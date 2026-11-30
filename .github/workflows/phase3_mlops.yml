@@ -1,4 +1,4 @@
-name: Phase 3 MLOps Pipeline (NLP + Prophet + MLflow/HF)
+name: Phase 3 MLOps Pipeline (NLP + Prophet + RAG + Monitoring)
 
 on:
   schedule:
@@ -16,6 +16,8 @@ jobs:
       MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       HF_REPO_ID: NadaKasa/c109-youtube-analytics-artifacts
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
 
     steps:
       - name: Checkout repository
@@ -27,7 +29,7 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Install CPU PyTorch, DVC, and MLOps dependencies
+      - name: Install CPU PyTorch, DVC, RAG, and MLOps dependencies
         run: |
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch
@@ -47,7 +49,11 @@ jobs:
             pyarrow \
             pandas \
             mlflow-skinny \
-            huggingface_hub
+            huggingface_hub \
+            faiss-cpu \
+            google-genai \
+            pydantic \
+            requests
 
       - name: Authenticate to GCP (Step2 Least-Privilege SA)
         uses: google-github-actions/auth@v2
@@ -66,6 +72,18 @@ jobs:
         run: |
           python mlops/nlp/run_prophet_forecast.py
 
-      - name: Run Phase 3-2 (Log to DagsHub MLflow & Upload to HF Hub)
+      - name: Run Phase 3-3a (Build Parent-Child FAISS Index)
+        run: |
+          python mlops/rag/build_faiss_index.py
+
+      - name: Run Phase 3-3b (Grounded RAG 4-Guard Smoke Test)
+        run: |
+          python mlops/rag/rag_engine.py
+
+      - name: Run Phase 3-3c (Drift & Schema Monitoring + Slack Alert)
+        run: |
+          python mlops/monitoring/drift_monitor.py
+
+      - name: Run Phase 3-2/3-3 (Log to DagsHub MLflow & Upload to HF Hub)
         run: |
           python mlops/nlp/log_experiment.py
