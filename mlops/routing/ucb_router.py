@@ -38,7 +38,13 @@ class UCBBanditRouter:
         try:
             from google.cloud import firestore
 
-            if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or os.environ.get("K_SERVICE"):
+            cred_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+            if cred_path and not Path(cred_path).exists():
+                # Cloud Run 上にローカル用の無効な鍵パスが残っている場合は解除して ADC を使う
+                os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
+                cred_path = None
+
+            if cred_path or os.environ.get("K_SERVICE"):
                 client = firestore.Client(database="(default)")
                 self.backend = "firestore"
                 return client

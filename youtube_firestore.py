@@ -9,6 +9,10 @@ from mlops.routing.ucb_router import UCBBanditRouter
 
 load_dotenv()
 
+_cred_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+if _cred_path and not os.path.exists(_cred_path):
+    os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
+
 app = Flask(__name__)
 
 
