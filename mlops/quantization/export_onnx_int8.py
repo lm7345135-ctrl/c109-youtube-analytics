@@ -29,6 +29,18 @@ SAMPLE_TEXTS = [
 ]
 
 
+class E5OnnxWrapper(torch.nn.Module):
+    """Transformers の forward 引数衝突を防ぎ、last_hidden_state のみを返すラッパー"""
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, return_dict=True)
+        return outputs.last_hidden_state
+
+
 def mean_pool_and_normalize(last_hidden_state: np.ndarray, attention_mask: np.ndarray) -> np.ndarray:
     mask = np.expand_dims(attention_mask, axis=-1).astype(np.float32)
     summed = np.sum(last_hidden_state * mask, axis=1)
@@ -43,7 +55,6 @@ def benchmark_onnx_session(session: ort.InferenceSession, encoded: dict, n_runs:
         "input_ids": encoded["input_ids"].astype(np.int64),
         "attention_mask": encoded["attention_mask"].astype(np.int64),
     }
-    # ウォームアップ
     out = session.run(None, inputs)[0]
     t0 = time.perf_counter()
     for _ in range(n_runs):
@@ -62,25 +73,27 @@ def main() -> None:
 
     print(f"[1/4] Loading {MODEL_NAME} ...")
     tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-    model = AutoModel.from_pretrained(MODEL_NAME)
-    model.eval()
+    base_model = AutoModel.from_pretrained(MODEL_NAME)
+    base_model.eval()
+    wrapper = E5OnnxWrapper(base_model).eval()
 
     dummy = tokenizer(SAMPLE_TEXTS[:2], padding=True, truncation=True, max_length=128, return_tensors="pt")
     print(f"[2/4] Exporting FP32 ONNX -> {fp32_path}")
-    export_kwargs = dict(
-        input_names=["input_ids", "attention_mask"],
-        output_names=["last_hidden_state"],
-        dynamic_axes={
-            "input_ids": {0: "batch", 1: "seq"},
-            "attention_mask": {0: "batch", 1: "seq"},
-            "last_hidden_state": {0: "batch", 1: "seq"},
-        },
-        opset_version=14,
-    )
-    try:
-        torch.onnx.export(model, (dummy["input_ids"], dummy["attention_mask"]), str(fp32_path), dynamo=False, **export_kwargs)
-    except TypeError:
-        torch.onnx.export(model, (dummy["input_ids"], dummy["attention_mask"]), str(fp32_path), **export_kwargs)
+    with torch.no_grad():
+        torch.onnx.export(
+            wrapper,
+            (dummy["input_ids"], dummy["attention_mask"]),
+            str(fp32_path),
+            input_names=["input_ids", "attention_mask"],
+            output_names=["last_hidden_state"],
+            dynamic_axes={
+                "input_ids": {0: "batch", 1: "seq"},
+                "attention_mask": {0: "batch", 1: "seq"},
+                "last_hidden_state": {0: "batch", 1: "seq"},
+            },
+            opset_version=14,
+            dynamo=False,
+        )
 
     print(f"[3/4] Quantizing to INT8 -> {int8_path}")
     quantize_dynamic(str(fp32_path), str(int8_path), weight_type=QuantType.QInt8)
@@ -122,7 +135,6 @@ def main() -> None:
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print("[OK] ONNX INT8 Report:", json.dumps(report, ensure_ascii=False, indent=2))
 
-    # DagsHub MLflow 記録（環境変数設定時）
     tracking_uri = os.getenv("MLFLOW_TRACKING_URI")
     if tracking_uri:
         try:
@@ -148,7 +160,6 @@ def main() -> None:
         except Exception as e:
             print(f"[WARN] MLflow logging skipped: {e}")
 
-    # Hugging Face Hub 登録（HF_TOKEN 設定時かつ品質ゲート通過時）
     hf_token = os.getenv("HF_TOKEN")
     hf_repo = os.getenv("HF_REPO_ID", "NadaKasa/c109-youtube-analytics-artifacts")
     if hf_token and passed_gate:
