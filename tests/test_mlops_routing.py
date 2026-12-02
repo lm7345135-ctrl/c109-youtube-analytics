@@ -48,3 +48,18 @@ def test_mlops_flask_endpoints(tmp_path, monkeypatch):
     res_opt = client.post("/mlops/optimize", json={"max_avg_latency_sec": 4.0})
     assert res_opt.status_code == 200
     assert res_opt.get_json()["optimization"]["solver_status"] == "Optimal"
+
+def test_constrained_ucb_respects_pulp_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(ucb_router, "ROUTING_DIR", tmp_path)
+    monkeypatch.setattr(ucb_router, "LOCAL_STATE_PATH", tmp_path / "bandit_state.json")
+    monkeypatch.setattr(ucb_router.UCBBanditRouter, "_init_firestore", lambda self: None)
+
+    router = ucb_router.UCBBanditRouter()
+    # gemini_api のシェアを意図的に 60% 超（20 / 30 = 66.7%）にする
+    router.state["arms"]["gemini_api"]["pulls"] = 20
+    router.state["arms"]["gemini_api"]["total_reward"] = 20 * 0.95
+    router.state["total_pulls"] = 30
+
+    decision = router.select_arm(enforce_pulp_constraints=True, max_gemini_share=0.60)
+    assert "gemini_api" in decision["pulp_excluded_arms"]
+    assert decision["selected_arm"] == "qlora_local"

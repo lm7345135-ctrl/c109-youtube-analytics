@@ -4,6 +4,8 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+from mlops.routing.pulp_optimizer import solve_traffic_allocation
+
 ROOT_DIR = Path(__file__).resolve().parents[2]
 ROUTING_DIR = ROOT_DIR / "data" / "outputs" / "routing"
 LOCAL_STATE_PATH = ROUTING_DIR / "bandit_state.json"
@@ -27,6 +29,7 @@ class UCBBanditRouter:
         self.collection_name = collection_name
         self.doc_id = doc_id
         self.backend = "local_json"
+        self.backend_error: str | None = None
         self.db = self._init_firestore()
         self.state = self._load_state()
 
@@ -36,11 +39,11 @@ class UCBBanditRouter:
             from google.cloud import firestore
 
             if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or os.environ.get("K_SERVICE"):
-                client = firestore.Client()
+                client = firestore.Client(database="(default)")
                 self.backend = "firestore"
                 return client
-        except Exception:
-            pass
+        except Exception as e:
+            self.backend_error = f"init: {type(e).__name__}: {e}"
         return None
 
     def _default_state(self) -> dict:
@@ -56,8 +59,10 @@ class UCBBanditRouter:
                 doc = self.db.collection(self.collection_name).document(self.doc_id).get()
                 if doc.exists:
                     return doc.to_dict()
-            except Exception:
+                return self._default_state()
+            except Exception as e:
                 self.backend = "local_json"
+                self.backend_error = f"load: {type(e).__name__}: {e}"
 
         if LOCAL_STATE_PATH.exists():
             return json.loads(LOCAL_STATE_PATH.read_text(encoding="utf-8"))
@@ -69,8 +74,9 @@ class UCBBanditRouter:
             try:
                 self.db.collection(self.collection_name).document(self.doc_id).set(self.state)
                 return
-            except Exception:
+            except Exception as e:
                 self.backend = "local_json"
+                self.backend_error = f"save: {type(e).__name__}: {e}"
 
         ROUTING_DIR.mkdir(parents=True, exist_ok=True)
         LOCAL_STATE_PATH.write_text(
@@ -93,13 +99,52 @@ class UCBBanditRouter:
                 scores[arm] = round(mean_reward + bonus, 4)
         return scores
 
-    def select_arm(self, exclude_arms: list[str] | None = None) -> dict:
-        scores = self.compute_ucb_scores(exclude_arms=exclude_arms)
+    def select_arm(
+        self,
+        exclude_arms: list[str] | None = None,
+        enforce_pulp_constraints: bool = True,
+        max_avg_latency_sec: float = 4.0,
+        max_gemini_share: float = 0.60,
+        max_cost_per_1k: float = 0.70,
+    ) -> dict:
+        excluded = set(exclude_arms or [])
+        pulp_excluded: list[str] = []
+        target_allocation: dict[str, float] = {}
+
+        if enforce_pulp_constraints:
+            opt = solve_traffic_allocation(
+                max_avg_latency_sec=max_avg_latency_sec,
+                max_gemini_share=max_gemini_share,
+                max_cost_per_1k=max_cost_per_1k,
+            )
+            if opt.get("solver_status") == "Optimal":
+                target_allocation = opt["optimal_allocation"]
+                total = max(1, int(self.state["total_pulls"]))
+                for arm, stats in self.state["arms"].items():
+                    if arm in excluded:
+                        continue
+                    current_share = int(stats["pulls"]) / total
+                    cap = float(target_allocation.get(arm, 1.0))
+                    if current_share > cap + 1e-6:
+                        pulp_excluded.append(arm)
+
+                # 全アームが除外される場合のみ安全のため制約除外を解除
+                remaining = [a for a in self.state["arms"] if a not in excluded and a not in pulp_excluded]
+                if remaining:
+                    excluded.update(pulp_excluded)
+                else:
+                    pulp_excluded = []
+
+        scores = self.compute_ucb_scores(exclude_arms=list(excluded))
         selected = max(scores, key=scores.get)
         return {
             "selected_arm": selected,
             "ucb_scores": scores,
+            "pulp_constrained": enforce_pulp_constraints,
+            "pulp_excluded_arms": pulp_excluded,
+            "target_allocation": target_allocation,
             "backend": self.backend,
+            "backend_error": self.backend_error,
             "total_pulls": self.state["total_pulls"],
         }
 
@@ -129,36 +174,25 @@ class UCBBanditRouter:
             "new_mean_reward": round(stats["total_reward"] / stats["pulls"], 4),
             "pulls": stats["pulls"],
             "backend": self.backend,
+            "backend_error": self.backend_error,
         }
 
     def get_status(self) -> dict:
         summary = {}
+        total = max(1, int(self.state["total_pulls"]))
         for arm, stats in self.state["arms"].items():
             pulls = max(1, int(stats["pulls"]))
             summary[arm] = {
                 "pulls": stats["pulls"],
+                "traffic_share": round(int(stats["pulls"]) / total, 4),
                 "mean_reward": round(float(stats["total_reward"]) / pulls, 4),
                 "avg_latency_sec": stats.get("avg_latency_sec", 0.0),
             }
         return {
             "backend": self.backend,
+            "backend_error": self.backend_error,
             "total_pulls": self.state["total_pulls"],
             "updated_at": self.state["updated_at"],
             "ucb_scores": self.compute_ucb_scores(),
             "arms": summary,
         }
-
-
-def main() -> None:
-    router = UCBBanditRouter()
-    choice = router.select_arm()
-    print("[OK] Initial UCB Selection:", json.dumps(choice, ensure_ascii=False))
-
-    # 報酬更新のスモークテスト（例: 選択されたアームが良好な応答を返した場合）
-    update = router.update_reward(choice["selected_arm"], reward=0.92, latency_sec=0.85)
-    print("[OK] Reward Update:", json.dumps(update, ensure_ascii=False))
-    print("[OK] Current Router Status:", json.dumps(router.get_status(), ensure_ascii=False, indent=2))
-
-
-if __name__ == "__main__":
-    main()

@@ -53,9 +53,14 @@ def mlops_router_status():
 def mlops_select_model():
     try:
         payload = request.get_json(silent=True) or {}
-        exclude_arms = payload.get("exclude_arms", [])
         router = UCBBanditRouter()
-        decision = router.select_arm(exclude_arms=exclude_arms)
+        decision = router.select_arm(
+            exclude_arms=payload.get("exclude_arms", []),
+            enforce_pulp_constraints=bool(payload.get("enforce_pulp_constraints", True)),
+            max_avg_latency_sec=float(payload.get("max_avg_latency_sec", 4.0)),
+            max_gemini_share=float(payload.get("max_gemini_share", 0.60)),
+            max_cost_per_1k=float(payload.get("max_cost_per_1k", 0.70)),
+        )
         return jsonify({"status": "ok", "decision": decision}), 200
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 400
