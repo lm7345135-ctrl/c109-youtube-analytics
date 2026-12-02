@@ -1,0 +1,37 @@
+project:
+  name: c109-youtube-analytics
+  seed: 42
+  hf_repo_id: NadaKasa/c109-youtube-analytics-artifacts
+
+nlp:
+  embedding_model: intfloat/multilingual-e5-small
+  optuna_trials: 20
+  noise_drift_threshold: 0.35
+
+llm:
+  base_model: Qwen/Qwen2.5-1.5B-Instruct
+  qlora:
+    load_in_4bit: true
+    bnb_4bit_quant_type: nf4
+    lora_r: 8
+    lora_alpha: 16
+    lora_dropout: 0.05
+    epochs: 3
+    learning_rate: 2.0e-4
+  benchmark:
+    golden_samples: 10
+    bootstrap_resamples: 1000
+    confidence_level: 0.95
+
+quantization:
+  target_embedding_model: intfloat/multilingual-e5-small
+  mode: onnx_int8_dynamic
+  max_cosine_drop: 0.02
+
+routing:
+  ucb_exploration_c: 0.5
+  pulp:
+    max_avg_latency_sec: 4.0
+    max_gemini_share: 0.60
+    max_cost_per_1k: 0.70
+    min_exploration_share: 0.05
