@@ -214,7 +214,7 @@ def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
 
     ax0 = axes[0]
     clusters = sorted(df["cluster"].unique()) if len(df) else []
-    palette = ["#E63946", "#1D3557", "#2A9D8F", "#F4A261", "#8338EC", "#00B4D8", "#FF006E", "#8AC926"]
+    palette = ["#E63946", "#1D4ED8", "#16A34A", "#F97316", "#9333EA", "#06B6D4", "#EC4899", "#84CC16"]
     for idx, cid in enumerate(clusters):
         sub = df[df["cluster"] == cid]
         sizes = np.clip(sub["like_count"].to_numpy(dtype=float) * 0.4 + 25.0, 25.0, 260.0)
@@ -223,7 +223,7 @@ def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
             sub["umap_x"],
             sub["umap_y"],
             s=sizes,
-            alpha=0.8,
+            alpha=0.82,
             color=color,
             label=f"Cluster {cid} (n={len(sub)})",
             edgecolors="white",
@@ -239,7 +239,7 @@ def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
     ax1 = axes[1]
     labels = ["QLoRA (Adopted)", "Gemini (Adopted)"]
     vals = [ab_stats["qlora_wins"], ab_stats["gemini_wins"]]
-    bars = ax1.bar(labels, vals, color=["#1D3557", "#F4A261"], width=0.5)
+    bars = ax1.bar(labels, vals, color=["#1D4ED8", "#F97316"], width=0.5)
     ax1.set_ylim(0, max(5, max(vals) + 2))
     ax1.set_ylabel("Adoption Count")
     ax1.set_title(
@@ -311,25 +311,41 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
 def answer_guide_bot(query: str) -> str:
     q = query.lower()
     if "島" in q or "umap" in q or "クラスター" in q or "散布図" in q or "軸" in q:
-        return "メイン画面では『話題の近さマップ（左右・上下の話題軸名つき）』と『反応マップ（いいね×返信）』を切替できます。全体キーワードと島別キーワードは自動で排他ロックされます。"
+        return "メイン画面では『話題の近さマップ（左右・上下の話題軸名つき）』と『反応マップ（いいね×返信）』を切替できます。全体キーワードと島別キーワードは矛盾防止のため自動で排他ロックされ、クリアボタンで一発解除できます。"
     if "pulp" in q or "遺伝" in q or "最適" in q or "代表" in q or "記憶" in q:
-        return "メイン画面下の「1. ベスト引用コメント集」で各島から最低1件以上ずつ代表コメントを自動抽出し、好みのバランスを記憶学習できます。PuLP vs GA の解釈ガイドも付いています。"
+        return "メイン画面下の「1. ベスト引用コメント集」で各島から最低1件以上ずつ代表コメントを自動抽出し、「👍 好みに記憶」で閲覧セッション中のバランス設定を保持できます。"
     if "a/b" in q or "ab" in q or "ベイズ" in q or "要約" in q or "p値" in q:
-        return "メイン画面下の「3. 各クラスター AI要約比較 ＆ ブラインドA/Bテスト」で全島の要約を比較採用できます。詳細パネルの『GO / 待機サイン』で本番AI切替の判断ができます。"
+        return "メイン画面下の「3. 各クラスター AI要約比較 ＆ ブラインドA/Bテスト」で全島の要約を比較採用できます。p値（偶然の偏り確率）が0.05を下回ると『GOサイン』が出て、本番AI切替の判断材料になります。"
     if "ペルソナ" in q or "多言語" in q or "海外" in q:
-        return "左サイドバーに「💬 ファンペルソナ AI」と「🌏 多言語・文化文脈ナビ」を常設しています。分析画面を見ながらいつでも仮想インタビューやスラング解説が使えます。"
+        return "左サイドバーに「💬 ファンペルソナ AI」と「🌏 多言語・文化文脈ナビ」を常設しています。分析画面を見ながらいつでも仮想インタビューや海外スラング解説が使えます。"
     if "レポート" in q or "pdf" in q or "png" in q or "保存" in q or "出力" in q:
-        return "左サイドバーの「📥 分析結果の出力・保存」から、Markdown・日本語 PDF・高解像度 PNG（300 DPI）をワンクリック保存できます。"
-    return "知りたい機能名（例: `島` / `軸` / `代表コメント` / `要約` / `ペルソナ` / `PDF`）を入力してください（APIトークン消費ゼロ）。"
+        return "左サイドバーの「📥 分析結果の出力・保存」で生成ボタンを押すと、現在の分析状態を Markdown・日本語 PDF・高解像度 PNG（300 DPI）で保存できます。"
+    return "知りたい機能名（例: `2軸の意味` / `記憶学習` / `p値とは` / `ペルソナ` / `PDF`）を入力してください（APIトークン消費ゼロ）。"
+
+
+def _set_qa_quick_query(q_text: str) -> None:
+    st.session_state["sb_guide_input"] = q_text
+    st.session_state["exp_open_qa"] = True
+
+
+def _keep_export_open() -> None:
+    st.session_state["exp_open_export"] = True
+
+
+def _keep_ab_open() -> None:
+    st.session_state["exp_open_ab"] = True
 
 
 def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
-    """左サイドバー下部へ「レポート出力」と「操作ガイド Q&A ボット」を常設"""
+    """左サイドバー下部へ「オンデマンド出力（軽量化）」と「クイックボタン付き Q&A ボット」を常設"""
     _init_ab_state()
     stats = compute_ab_statistics(st.session_state["ab_logs"])
 
     st.sidebar.divider()
-    with st.sidebar.expander("📥 分析結果の出力・保存 (MD / PDF / PNG)", expanded=False):
+    with st.sidebar.expander(
+        "📥 分析結果の出力・保存 (MD / PDF / PNG)",
+        expanded=bool(st.session_state.get("exp_open_export", False)),
+    ):
         selected_sections = st.multiselect(
             "Markdown に含める項目",
             REPORT_SECTION_OPTIONS,
@@ -343,41 +359,68 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
             include_sections=selected_sections,
             selected_portfolio=portfolio_df,
         )
-        pdf_bytes = generate_pdf_report(df, stats)
-        png_bytes = generate_highres_png(df, stats)
-
         st.download_button(
-            label="📄 Markdown 保存",
+            label="📄 Markdown をすぐ保存",
             data=report_md.encode("utf-8"),
             file_name="c109_analytics_report.md",
             mime="text/markdown",
             use_container_width=True,
             key="sb_dl_md",
         )
-        st.download_button(
-            label="📕 日本語 PDF 保存",
-            data=pdf_bytes,
-            file_name="c109_analytics_report.pdf",
-            mime="application/pdf",
+
+        # 毎回の描画負荷を避けるため、PDF / 300DPI PNG はボタン押下時のみオンデマンド生成
+        if st.button(
+            "🔄 現在の分析結果で PDF / PNG を生成",
+            key="btn_generate_exports",
             type="primary",
             use_container_width=True,
-            key="sb_dl_pdf",
-        )
-        st.download_button(
-            label="🖼️ 高解像度 PNG 保存 (300DPI)",
-            data=png_bytes,
-            file_name="c109_analytics_300dpi.png",
-            mime="image/png",
-            use_container_width=True,
-            key="sb_dl_png",
-        )
+            on_click=_keep_export_open,
+        ):
+            with st.spinner("PDF ＆ 高解像度 PNG (300DPI) を生成中..."):
+                st.session_state["cached_pdf_bytes"] = generate_pdf_report(df, stats)
+                st.session_state["cached_png_bytes"] = generate_highres_png(df, stats)
+                st.session_state["cached_export_time"] = datetime.datetime.now().strftime("%H:%M:%S")
 
-    with st.sidebar.expander("❓ 操作ガイド Q&A ボット (無料)", expanded=False):
-        guide_q = st.text_input("使い方を質問する", placeholder="例: PDF保存 / ペルソナAI", key="sb_guide_input")
+        if "cached_pdf_bytes" in st.session_state and "cached_png_bytes" in st.session_state:
+            st.caption(f"✅ 生成済み（{st.session_state.get('cached_export_time', '')} 時点）")
+            st.download_button(
+                label="📕 日本語 PDF を保存",
+                data=st.session_state["cached_pdf_bytes"],
+                file_name="c109_analytics_report.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+                key="sb_dl_pdf",
+            )
+            st.download_button(
+                label="🖼️ 高解像度 PNG を保存 (300DPI)",
+                data=st.session_state["cached_png_bytes"],
+                file_name="c109_analytics_300dpi.png",
+                mime="image/png",
+                use_container_width=True,
+                key="sb_dl_png",
+            )
+        else:
+            st.caption("※ 動作軽量化のため、PDF と 300DPI PNG は上のボタンを押したときに最新状態で生成します。")
+
+    if "sb_guide_input" not in st.session_state:
+        st.session_state["sb_guide_input"] = ""
+
+    with st.sidebar.expander(
+        "❓ 操作ガイド Q&A ボット (無料)",
+        expanded=bool(st.session_state.get("exp_open_qa", False)),
+    ):
+        st.caption("よくある質問（1クリック）:")
+        q1, q2, q3 = st.columns(3)
+        with q1:
+            st.button("2軸の意味", key="qa_btn_axis", use_container_width=True, on_click=_set_qa_quick_query, args=("2軸の意味は？",))
+        with q2:
+            st.button("記憶学習", key="qa_btn_mem", use_container_width=True, on_click=_set_qa_quick_query, args=("記憶学習とは？",))
+        with q3:
+            st.button("p値とは", key="qa_btn_p", use_container_width=True, on_click=_set_qa_quick_query, args=("p値とは？",))
+
+        guide_q = st.text_input("または自由に質問を入力", placeholder="例: PDF保存 / ペルソナAI", key="sb_guide_input")
         if guide_q.strip():
             st.info(answer_guide_bot(guide_q))
-        else:
-            st.caption("キーワード例: `島` / `軸` / `代表コメント` / `要約` / `ペルソナ` / `PDF`")
 
 
 def render_ab_inline_section(df: pd.DataFrame) -> None:
@@ -388,7 +431,7 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
 
     st.caption(
         "現在表示している各「島」の要約を 2 つの AI（独自学習 QLoRA / 商用 Gemini）で生成し、名前を隠して比較します。"
-        "良い要約を採用すると、その選好ログが次期再学習（CT）の教師データとして蓄積されます。"
+        "画面上の採用回数は閲覧セッション中有効で、採用ログは裏側の継続的学習（CT）基盤にも自動記録されます。"
     )
 
     pairs = build_dynamic_blind_pairs(df)
@@ -405,7 +448,16 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
         }
         for p in pairs
     ]
-    st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+    st.dataframe(
+        pd.DataFrame(table_rows),
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "クラスター（島）": st.column_config.TextColumn(width="medium"),
+            "モデル X の要約": st.column_config.TextColumn(width="large"),
+            "モデル Y の要約": st.column_config.TextColumn(width="large"),
+        },
+    )
 
     topic_names = [p["topic"] for p in pairs]
     sel_col, rst_col = st.columns([4, 1])
@@ -414,7 +466,7 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
         chosen_topic = st.selectbox("採点するクラスター（島）を選択", topic_names, index=default_idx, key="ab_topic_select")
     with rst_col:
         st.write("")
-        if st.button("🔄 採用履歴リセット", key="btn_reset_ab", use_container_width=True):
+        if st.button("🔄 採用履歴リセット", key="btn_reset_ab", use_container_width=True, on_click=_keep_ab_open):
             st.session_state["ab_logs"] = []
             st.rerun()
 
@@ -423,10 +475,10 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
     c_left, c_right = st.columns(2)
     with c_left:
         st.info(f"**モデル X の要約**\n\n{pair[arm_left]}")
-        vote_left = st.button("モデル X の要約を採用", key="vote_left", type="primary", use_container_width=True)
+        vote_left = st.button("モデル X の要約を採用", key="vote_left", type="primary", use_container_width=True, on_click=_keep_ab_open)
     with c_right:
         st.info(f"**モデル Y の要約**\n\n{pair[arm_right]}")
-        vote_right = st.button("モデル Y の要約を採用", key="vote_right", type="primary", use_container_width=True)
+        vote_right = st.button("モデル Y の要約を採用", key="vote_right", type="primary", use_container_width=True, on_click=_keep_ab_open)
 
     if vote_left or vote_right:
         winner = arm_left if vote_left else arm_right
@@ -451,7 +503,6 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
     m2.metric("Gemini (商用AI) 採用回数", f"{stats['gemini_wins']} 回")
     m3.metric("実力差の判定", stats["verdict_ja"])
 
-    # 重複するベイズ棒グラフを省き、GO/待機サイン＋3指標メトリクスで簡潔に表示（PDF要件維持）
     with st.expander("🚦 AI切替のGO / 待機サイン（詳細な統計検定・ベイズ優勢度）を見る", expanded=False):
         st.info(f"**🚦 運用おすすめアクション:** {stats['action_guide']}")
         st.caption(

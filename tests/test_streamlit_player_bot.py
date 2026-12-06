@@ -294,3 +294,20 @@ def test_umap_axis_topic_labels_and_keyword_island_names():
     labeled = apply_keyword_island_labels(df, per_cluster_keywords={0: ["ライブ", "演出", "照明"]})
     c0_label = labeled[labeled["cluster"] == 0]["cluster_label"].iloc[0]
     assert "ライブ・演出・照明" in c0_label
+
+def test_reply_sample_dataset_and_hover_wrap():
+    """返信付き体験サンプルにいいね上位3件の返信が含まれ、ホバー折り返しが機能すること"""
+    pytest.importorskip("streamlit")
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+    import app
+    from nlp_analysis import parse_top_replies
+
+    sample_df = app.build_sample_dataset_with_replies()
+    assert len(sample_df) >= 10
+    top3 = parse_top_replies(sample_df.iloc[0]["top_replies"], max_n=3)
+    assert len(top3) == 3
+    assert top3[0]["like_count"] >= top3[1]["like_count"] >= top3[2]["like_count"]
+
+    wrapped = app._wrap_hover_text("あ" * 70, width=30)
+    assert "<br>" in wrapped
