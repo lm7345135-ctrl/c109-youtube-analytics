@@ -4,7 +4,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
 import requests
 import streamlit as st
 
@@ -16,11 +15,12 @@ from data_sources import (
     parse_x_dom_upload,
 )
 from nlp_analysis import (
-    POLARITY_JA_MAP,
     classify_posting_styles,
     enrich_sentiment_columns,
+    extract_stage_keywords,
     parse_top_replies,
     recluster_with_constraints,
+    select_top_comments_balanced,
 )
 from optimizers import recommend_islands_bayesian, solve_portfolio_ga, solve_portfolio_pulp
 from persona_ai import (
@@ -303,7 +303,7 @@ def render_fast_path_sidebar() -> None:
 
 
 def render_pulp_inline_section(df: pd.DataFrame) -> None:
-    """メイン画面の開閉パネル①：企画用ベスト引用コメント集（各島最低1件・記憶学習）"""
+    """メイン画面の開閉パネル①：企画用ベスト引用コメント集（各島最低1件・記憶学習・青枠削除）"""
     if "portfolio_pref" not in st.session_state:
         st.session_state["portfolio_pref"] = {
             "max_items": max(6, int(df["cluster"].nunique()) if len(df) else 6),
@@ -376,12 +376,6 @@ def render_pulp_inline_section(df: pd.DataFrame) -> None:
     }
     st.dataframe(pulp_res["selected"][cols].rename(columns=sel_rename), use_container_width=True, hide_index=True)
 
-    copy_lines = [
-        f"- [{r.get('cluster_label', '')}] (👍{int(r.get('like_count', 0))}) {r.get('text', '')}"
-        for _, r in pulp_res["selected"].iterrows()
-    ]
-    st.code("\n".join(copy_lines), language="markdown")
-
     with st.expander("⚙️ アルゴリズム性能検証（PuLP 厳密解 vs 遺伝的アルゴリズム GA 近似解）", expanded=False):
         comp = pd.DataFrame(
             [
@@ -405,7 +399,7 @@ def render_pulp_inline_section(df: pd.DataFrame) -> None:
 
 
 def render_cluster_style_inline_section(df: pd.DataFrame) -> None:
-    """メイン画面の開閉パネル③：クラスター別投稿スタイル比較 ＆ 関与度具体例"""
+    """メイン画面の開閉パネル③：クラスター別投稿スタイル比較 ＆ SNS 会話の流れ（Lv1→Lv2→Lv3）"""
     styled_df = classify_posting_styles(df)
     if len(styled_df) == 0:
         return
@@ -459,24 +453,53 @@ def render_cluster_style_inline_section(df: pd.DataFrame) -> None:
         fig_pol.update_layout(xaxis_title="クラスター (話題の島)", yaxis_title="コメント数", height=320)
         st.plotly_chart(fig_pol, use_container_width=True)
 
-    # コメント関与度の段階と具体例（全体に対する割合＋実コメント例を明示）
-    st.markdown("**📈 コメント関与度レベルの内訳（全体に対する割合 ＆ 実コメント具体例）**")
-    total_n = len(styled_df)
+    # SNS 会話の流れ・発展パターン（Lv1 → Lv2 → Lv3）
+    st.divider()
+    st.markdown("**🌊 SNS 会話の流れ・発展パターン（Lv1 火種 ➡ Lv2 感情分岐 ➡ Lv3 考察・議論深化）**")
+    total_n = max(1, len(styled_df))
     lv1 = styled_df[(styled_df["polarity"] == "neutral") & (styled_df["text"].astype(str).str.len() < 40)]
     lv2 = styled_df[styled_df["polarity"] != "neutral"]
     lv3 = styled_df[(styled_df["text"].astype(str).str.len() >= 40) | (styled_df["reply_count"] >= 1)]
 
-    s1, s2, s3 = st.columns(3)
-    for col, title, sub in [
-        (s1, "Lv1. ライト反応・短文", lv1),
-        (s2, "Lv2. 明確な感情表出（ポジ/ネガ/混在）", lv2),
-        (s3, "Lv3. 具体的考察・議論（40字+ / 返信）", lv3),
-    ]:
+    kw1 = extract_stage_keywords(lv1["text"].tolist(), top_n=3)
+    kw2 = extract_stage_keywords(lv2["text"].tolist(), top_n=3)
+    kw3 = extract_stage_keywords(lv3["text"].tolist(), top_n=3)
+
+    p1 = len(lv1) / total_n * 100.0
+    p2 = len(lv2) / total_n * 100.0
+    p3 = len(lv3) / total_n * 100.0
+    pos2 = int((lv2["polarity"] == "positive").sum())
+    neg2 = int((lv2["polarity"] == "negative").sum())
+    both2 = int((lv2["polarity"] == "both").sum())
+
+    kw1_txt = "・".join(kw1) if kw1 else "短文リアクション"
+    kw3_txt = "・".join(kw3) if kw3 else "詳細な感想・議論"
+    st.info(
+        f"**【このデータの会話傾向】** まず **Lv1（{p1:.1f}%）** で「{kw1_txt}」に関する短文ツッコミ・名前呼びが火種になり、"
+        f"**Lv2（{p2:.1f}%）** で感情（👍ポジ {pos2}件 / ⚠️ネガ {neg2}件 / ⚖️混在 {both2}件）へ分岐したうえで、"
+        f"**Lv3（{p3:.1f}%）** の「{kw3_txt}」を軸にした長文考察・議論へ発展する流れが見られます。"
+    )
+
+    s1, arr1, s2, arr2, s3 = st.columns([3, 0.35, 3, 0.35, 3])
+    stages = [
+        (s1, "Lv1. 火種・ライト反応", p1, lv1, kw1, "名前呼び・短文ツッコミ・時刻共有で話題に火がつく段階"),
+        (s2, "Lv2. 感情の増幅・分岐", p2, lv2, kw2, "称賛・不満・葛藤など明確な感情表現が表に出て拡散する段階"),
+        (s3, "Lv3. 具体的考察・議論深化", p3, lv3, kw3, "40字以上の長文考察や返信のやり取りで深く語り合う段階"),
+    ]
+    for col, title, pct, sub, kws, desc in stages:
         with col:
-            pct = len(sub) / max(1, total_n) * 100.0
-            st.metric(title, f"{pct:.1f}% ({len(sub)} / {total_n} 件)")
+            st.markdown(f"**{title}**")
+            st.metric("全体に対する割合", f"{pct:.1f}% ({len(sub)} / {total_n} 件)")
+            st.caption(desc)
+            if kws:
+                st.caption(f"🏷️ 頻出傾向ワード: `{'` `'.join(kws)}`")
             for _, ex in sub.sort_values("like_count", ascending=False).head(2).iterrows():
-                st.caption(f"・(👍{int(ex['like_count'])}) {str(ex['text'])[:55]}")
+                st.caption(f"💬 (👍{int(ex['like_count'])}) {str(ex['text'])[:52]}")
+
+    with arr1:
+        st.markdown("<div style='text-align:center; font-size:24px; padding-top:70px;'>➡</div>", unsafe_allow_html=True)
+    with arr2:
+        st.markdown("<div style='text-align:center; font-size:24px; padding-top:70px;'>➡</div>", unsafe_allow_html=True)
 
 
 def render_main_workspace_tab(df: pd.DataFrame, source_note: str, is_real: bool) -> pd.DataFrame:
@@ -493,16 +516,42 @@ def render_main_workspace_tab(df: pd.DataFrame, source_note: str, is_real: bool)
         st.session_state["cluster_params"] = {
             "min_likes": 0,
             "min_replies": 0,
-            "kw1": "",
-            "kw2": "",
-            "kw3": "",
-            "search_mode": "AND",
             "n_clusters": 5,
             "min_sim": 0.05,
         }
     cp = st.session_state["cluster_params"]
 
+    # 排他制御フラグ：各島個別キーワードに1文字でも入力があれば全体キーワードをロック
+    has_island_kw = any(
+        str(st.session_state.get(k, "")).strip()
+        for k in list(st.session_state.keys())
+        if k.startswith("ikw_")
+    )
+
     st.markdown("#### 🎛️ 分析条件・クラスター形成の事前調整")
+
+    # 全体キーワード3枠（リアルタイム排他ロック対応のためフォーム外に配置）
+    if has_island_kw:
+        st.caption("🔒 各クラスター（島）ごとの個別キーワードが入力されているため、全体キーワードはロック中です（矛盾防止）。")
+    k1, k2, k3, k4 = st.columns([1.5, 1.5, 1.5, 1.2])
+    with k1:
+        g_kw1 = st.text_input("全体キーワード 1", placeholder="例: ライブ", key="global_kw_1", disabled=has_island_kw)
+    with k2:
+        g_kw2 = st.text_input("全体キーワード 2", placeholder="例: 演出", key="global_kw_2", disabled=has_island_kw)
+    with k3:
+        g_kw3 = st.text_input("全体キーワード 3", placeholder="例: 声優", key="global_kw_3", disabled=has_island_kw)
+    with k4:
+        g_mode = st.radio(
+            "全体3枠の条件",
+            ["AND (すべて含む)", "OR (いずれか含む)"],
+            key="global_kw_mode",
+            disabled=has_island_kw,
+        )
+
+    active_global_kws = [] if has_island_kw else [g_kw1, g_kw2, g_kw3]
+    has_global_kw = any(k.strip() for k in active_global_kws)
+    global_mode_key = "AND" if str(g_mode).startswith("AND") else "OR"
+
     with st.form("recluster_condition_form"):
         r1c1, r1c2, r1c3, r1c4 = st.columns([1.5, 1.5, 1.5, 1.5])
         with r1c1:
@@ -523,29 +572,11 @@ def render_main_workspace_tab(df: pd.DataFrame, source_note: str, is_real: bool)
                 help="0〜1 で調整できます。0.8 以上にすると大半が「島-1: 独立・その他」に分離されます。",
             )
 
-        k1, k2, k3, k4 = st.columns([1.5, 1.5, 1.5, 1.2])
-        with k1:
-            f_kw1 = st.text_input("全体キーワード 1", value=cp["kw1"], placeholder="例: ライブ")
-        with k2:
-            f_kw2 = st.text_input("全体キーワード 2", value=cp["kw2"], placeholder="例: 演出")
-        with k3:
-            f_kw3 = st.text_input("全体キーワード 3", value=cp["kw3"], placeholder="例: 声優")
-        with k4:
-            f_mode = st.radio(
-                "全体3枠の条件",
-                ["AND (すべて含む)", "OR (いずれか含む)"],
-                index=0 if cp["search_mode"] == "AND" else 1,
-            )
-
         submitted = st.form_submit_button("🔄 この分析条件で再クラスタリングを実行", type="primary", use_container_width=True)
         if submitted:
             st.session_state["cluster_params"] = {
                 "min_likes": f_min_likes,
                 "min_replies": f_min_replies,
-                "kw1": f_kw1,
-                "kw2": f_kw2,
-                "kw3": f_kw3,
-                "search_mode": "AND" if f_mode.startswith("AND") else "OR",
                 "n_clusters": f_n_clusters,
                 "min_sim": f_min_sim,
             }
@@ -555,12 +586,12 @@ def render_main_workspace_tab(df: pd.DataFrame, source_note: str, is_real: bool)
         df,
         min_likes=int(cp["min_likes"]),
         min_replies=int(cp["min_replies"]),
-        keywords=[cp["kw1"], cp["kw2"], cp["kw3"]],
-        mode=cp["search_mode"],
+        keywords=active_global_kws,
+        mode=global_mode_key,
     )
 
     if len(filtered) == 0:
-        st.warning("条件に一致するコメントがありません。フィルタ条件を緩めて再度「再クラスタリングを実行」を押してください。")
+        st.warning("条件に一致するコメントがありません。フィルタ条件を緩めてください。")
         return filtered
 
     working_df = recluster_with_constraints(
@@ -569,23 +600,30 @@ def render_main_workspace_tab(df: pd.DataFrame, source_note: str, is_real: bool)
         min_similarity=float(cp["min_sim"]),
     )
 
-    # 各クラスター個別のキーワード3枠絞り込みパネル
+    # 各クラスター個別のキーワード3枠絞り込みパネル（全体キーワード入力時は自動ロック）
     all_islands = sorted(working_df["cluster_label"].unique().tolist())
     with st.expander("🔍 各クラスター（島）ごとの個別キーワード絞り込み（各島上限3つ・AND/OR対応）", expanded=False):
-        st.caption("島ごとに別々のキーワード（最大3つ）を入力して、特定の島だけピンポイントに絞り込めます。")
+        if has_global_kw:
+            st.info("🔒 全体キーワードが入力されているため、各島ごとの個別キーワードはロック中です（矛盾防止）。全体キーワードを空にすると入力できます。")
+        else:
+            st.caption("島ごとに別々のキーワード（最大3つ）を入力して絞り込めます（入力中は上部の全体キーワードが自動ロックされます）。")
+
         per_island_dfs = []
         for idx_i, island_name in enumerate(all_islands):
             sub_island = working_df[working_df["cluster_label"] == island_name]
             ic1, ic2, ic3, ic4 = st.columns([1.4, 1.4, 1.4, 1.1])
             with ic1:
-                ik1 = st.text_input(f"{island_name}｜KW1", key=f"ikw_{idx_i}_1")
+                ik1 = st.text_input(f"{island_name}｜KW1", key=f"ikw_{idx_i}_1", disabled=has_global_kw)
             with ic2:
-                ik2 = st.text_input(f"KW2", key=f"ikw_{idx_i}_2")
+                ik2 = st.text_input("KW2", key=f"ikw_{idx_i}_2", disabled=has_global_kw)
             with ic3:
-                ik3 = st.text_input(f"KW3", key=f"ikw_{idx_i}_3")
+                ik3 = st.text_input("KW3", key=f"ikw_{idx_i}_3", disabled=has_global_kw)
             with ic4:
-                imode = st.radio("条件", ["AND", "OR"], horizontal=True, key=f"imode_{idx_i}")
-            per_island_dfs.append(filter_comments_three_slots(sub_island, 0, 0, [ik1, ik2, ik3], imode))
+                imode = st.radio("条件", ["AND", "OR"], horizontal=True, key=f"imode_{idx_i}", disabled=has_global_kw)
+            if has_global_kw:
+                per_island_dfs.append(sub_island)
+            else:
+                per_island_dfs.append(filter_comments_three_slots(sub_island, 0, 0, [ik1, ik2, ik3], imode))
         if per_island_dfs:
             working_df = pd.concat(per_island_dfs, ignore_index=True)
 
@@ -593,7 +631,6 @@ def render_main_workspace_tab(df: pd.DataFrame, source_note: str, is_real: bool)
         st.warning("クラスター個別キーワードに一致するコメントがありません。")
         return working_df
 
-    # 4分類メトリクス
     pos_n = int((working_df["polarity"] == "positive").sum())
     neg_n = int((working_df["polarity"] == "negative").sum())
     both_n = int((working_df["polarity"] == "both").sum())
@@ -607,7 +644,6 @@ def render_main_workspace_tab(df: pd.DataFrame, source_note: str, is_real: bool)
     m4.metric("両方（混在）", f"{both_n / tot * 100:.1f}% ({both_n}件)")
     m5.metric("いずれでもない", f"{neu_n / tot * 100:.1f}% ({neu_n}件)")
 
-    # 2軸マップ切替（UMAP 話題の近さ vs 縦軸いいね×横軸返信数）
     map_mode = st.radio(
         "散布図の2軸表示切替",
         ["🗺️ 話題の近さマップ (UMAP / 言葉が近いほど近くに配置)", "📈 反応マップ (縦軸：いいね数 × 横軸：返信数)"],
@@ -650,18 +686,18 @@ def render_main_workspace_tab(df: pd.DataFrame, source_note: str, is_real: bool)
         )
     st.plotly_chart(fig, use_container_width=True)
 
-    # 上位エンゲージメントコメント（4分類フィルタ・比率表示・返信上位3件）
-    st.subheader("上位エンゲージメントコメント（高反応ランキング ＆ 返信上位3件）")
+    # 上位エンゲージメントコメント（各クラスター最低1件以上を必ず保証）
+    st.subheader("上位エンゲージメントコメント（各島最低1件保証 ＆ 返信上位3件）")
     polarity_filter = st.radio(
         "文脈の感情分類で絞り込み",
         ["すべて表示", "ポジティブのみ", "ネガティブのみ", "両方（混在）", "いずれでもない（中立）"],
         horizontal=True,
         key="top_polarity_filter",
     )
-    ranked = working_df.copy()
+    ranked_base = working_df.copy()
     if polarity_filter != "すべて表示":
-        ranked = ranked[ranked["polarity_ja"] == polarity_filter]
-    ranked = ranked.sort_values("like_count", ascending=False).head(15)
+        ranked_base = ranked_base[ranked_base["polarity_ja"] == polarity_filter]
+    ranked = select_top_comments_balanced(ranked_base, top_n=15)
 
     display_cols = [
         c
@@ -689,7 +725,6 @@ def render_main_workspace_tab(df: pd.DataFrame, source_note: str, is_real: bool)
     if not has_any_replies:
         st.caption("※ 現在のデータセットには返信本文が格納されていません。サイドバーの「API 直接取得」または X 拡張機能ファイル（返信付き）を読み込むと、いいね上位 3 件の返信がここに自動展開されます。")
 
-    # メイン画面直下に 3 つの統合開閉パネルを配置
     st.divider()
     with st.expander("📌 1. 企画書・AI要約用「ベスト引用コメント集」自動作成（各島最低1件・記憶学習対応）", expanded=False):
         render_pulp_inline_section(working_df)
@@ -697,7 +732,7 @@ def render_main_workspace_tab(df: pd.DataFrame, source_note: str, is_real: bool)
     with st.expander("🧪 2. 各クラスター AI要約比較一覧 ＆ ブラインド A/Bテスト（採用回数・CT学習）", expanded=False):
         render_ab_inline_section(working_df)
 
-    with st.expander("📊 3. クラスター別・投稿スタイル比較 ＆ 関与度レベル具体例", expanded=False):
+    with st.expander("📊 3. クラスター別・投稿スタイル比較 ＆ SNS会話の流れ（Lv1→2→3）", expanded=False):
         render_cluster_style_inline_section(working_df)
 
     return working_df
@@ -794,7 +829,7 @@ def main() -> None:
         return
 
     st.title("📊 C109 YouTube / X Analytics & MLOps Studio (SNS分析・AI運用スタジオ)")
-    st.caption("メイン画面「コメントの島 ＆ 統合分析ワークスペース」1枚で、探索・厳選抽出・要約A/B検証・スタイル比較まで完結")
+    st.caption("メイン画面「コメントの島 ＆ 統合分析ワークスペース」1枚で、探索・厳選抽出・要約A/B検証・会話フロー分析まで完結")
 
     render_fast_path_sidebar()
 

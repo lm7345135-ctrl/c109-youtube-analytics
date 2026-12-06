@@ -57,7 +57,6 @@ def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
             "pos_neg_ratio": "ポジ 0.00 : ネガ 0.00",
         }
 
-    # 逆接がある場合は前半・後半を分けて評価（後半の文脈をやや重視）
     clauses = [s]
     weights = [1.0]
     for adv in ADVERSATIVES:
@@ -144,15 +143,21 @@ def enrich_sentiment_columns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _top_keyword_label(texts: list[str]) -> str:
+def extract_stage_keywords(texts: list[str], top_n: int = 4) -> list[str]:
+    """コメント群から頻出キーワード（会話傾向ワード）を抽出"""
     tokens = []
     for t in texts:
         tokens.extend(re.findall(r"[ァ-ヶー]{2,}|[一-龥]{2,}|[A-Za-z]{4,}", str(t)))
-    stop = {"こと", "もの", "これ", "それ", "よう", "感じ", "動画", "コメント", "https", "http", "さん"}
+    stop = {"こと", "もの", "これ", "それ", "よう", "感じ", "動画", "コメント", "https", "http", "さん", "本当"}
     filtered = [w for w in tokens if w.lower() not in stop]
     if not filtered:
-        return "一般トピック"
-    return "・".join([w for w, _ in Counter(filtered).most_common(2)])
+        return []
+    return [w for w, _ in Counter(filtered).most_common(top_n)]
+
+
+def _top_keyword_label(texts: list[str]) -> str:
+    kws = extract_stage_keywords(texts, top_n=2)
+    return "・".join(kws) if kws else "一般トピック"
 
 
 def recluster_with_constraints(
@@ -217,6 +222,31 @@ def recluster_with_constraints(
             label_map[int(cid)] = f"島{int(cid)}: {kw}"
     out["cluster_label"] = out["cluster"].map(label_map)
     return out
+
+
+def select_top_comments_balanced(df: pd.DataFrame, top_n: int = 15) -> pd.DataFrame:
+    """
+    上位エンゲージメントコメント抽出において、
+    表示中の各クラスター（島）から最低1件以上を必ず含めたうえで、
+    残り枠を全体のいいね数上位で補完して返す。
+    """
+    if len(df) == 0:
+        return df.copy()
+    if "cluster" not in df.columns:
+        return df.sort_values("like_count", ascending=False).head(top_n).copy()
+
+    guaranteed_indices: list[Any] = []
+    for _, grp in df.groupby("cluster"):
+        top_idx = grp.sort_values("like_count", ascending=False).index[0]
+        guaranteed_indices.append(top_idx)
+
+    guaranteed_set = set(guaranteed_indices)
+    remain_slots = max(0, int(top_n) - len(guaranteed_indices))
+    rest = df.drop(index=list(guaranteed_set)).sort_values("like_count", ascending=False)
+    extra_indices = rest.head(remain_slots).index.tolist()
+
+    combined = df.loc[guaranteed_indices + extra_indices].sort_values("like_count", ascending=False)
+    return combined.copy()
 
 
 def parse_top_replies(raw_replies: Any, max_n: int = 3) -> list[dict[str, Any]]:

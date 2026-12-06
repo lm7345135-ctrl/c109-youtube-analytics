@@ -233,3 +233,36 @@ def test_three_slot_keyword_filter_and_or():
     res_or = app.filter_comments_three_slots(df, 0, 0, ["演出", "ガチャ", ""], "OR")
     assert len(res_and) == 1
     assert len(res_or) == 2
+
+def test_top_comments_balanced_guarantees_all_clusters():
+    """上位エンゲージメントコメントが各クラスターから最低1件以上を必ず含むこと"""
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+    import pandas as pd
+    from nlp_analysis import select_top_comments_balanced
+
+    df = pd.DataFrame(
+        {
+            "cluster": [0] * 10 + [1, 2],
+            "like_count": [500, 450, 400, 350, 300, 250, 200, 150, 100, 50, 5, 2],
+            "text": [f"コメント{i}" for i in range(12)],
+        }
+    )
+    top = select_top_comments_balanced(df, top_n=5)
+    assert len(top) == 5
+    assert {0, 1, 2}.issubset(set(top["cluster"].tolist()))
+
+
+def test_ab_action_guide_go_and_wait_signs():
+    """採用履歴に応じて GO サインと待機サインが正しく出し分けられること"""
+    pytest.importorskip("scipy")
+    pytest.importorskip("streamlit")
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+    from ab_testing_report import compute_ab_statistics
+
+    wait_stats = compute_ab_statistics([{"winner": "qlora_local", "loser": "gemini_api"}] * 2)
+    go_stats = compute_ab_statistics([{"winner": "gemini_api", "loser": "qlora_local"}] * 8)
+
+    assert "待機" in wait_stats["action_guide"]
+    assert "GOサイン" in go_stats["action_guide"]
