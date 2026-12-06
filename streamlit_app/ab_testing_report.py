@@ -7,7 +7,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
-from scipy.stats import chi2_contingency
+from scipy.stats import binomtest, chisquare
 
 
 BLIND_PAIRS = [
@@ -31,7 +31,6 @@ BLIND_PAIRS = [
 
 def _init_ab_state() -> None:
     if "ab_logs" not in st.session_state:
-        # 初期シード（過去の検証ログとして少量のベースラインを保持）
         st.session_state["ab_logs"] = [
             {"winner": "qlora_local", "loser": "gemini_api", "topic": "初期ベースライン"},
             {"winner": "gemini_api", "loser": "qlora_local", "topic": "初期ベースライン"},
@@ -45,16 +44,23 @@ def _init_ab_state() -> None:
 
 
 def compute_ab_statistics(logs: list[dict[str, str]]) -> dict[str, Any]:
-    """カイ二乗検定およびベイズ A/B テスト（Beta事後分布モンテカルロ）を算出"""
+    """
+    1標本カイ二乗適合度検定（H0: 勝率50:50）、厳密二項検定（小標本対応）、
+    およびベイズ A/B テスト（Beta事後分布モンテカルロ）を算出。
+    """
     q_wins = sum(1 for x in logs if x["winner"] == "qlora_local")
     g_wins = sum(1 for x in logs if x["winner"] == "gemini_api")
     total = q_wins + g_wins
 
-    # 2x2 分割表（勝数 / 敗数）でカイ二乗検定
-    p_value = 1.0
-    if total >= 2 and q_wins > 0 and g_wins > 0:
-        table = np.array([[q_wins, g_wins], [g_wins, q_wins]])
-        _, p_value, _, _ = chi2_contingency(table)
+    # 1標本カイ二乗適合度検定（二重計上なし）
+    chi2_p = 1.0
+    if total >= 2:
+        chi2_p = float(chisquare(f_obs=[q_wins, g_wins], f_exp=[total / 2.0, total / 2.0]).pvalue)
+
+    # 厳密二項検定（期待度数 < 5 の小標本でも厳密）
+    binom_p = 1.0
+    if total >= 1:
+        binom_p = float(binomtest(k=max(q_wins, g_wins), n=total, p=0.5, alternative="two-sided").pvalue)
 
     # ベイズ A/B テスト: Beta(1 + wins, 1 + losses)
     rng = np.random.default_rng(42)
@@ -69,7 +75,9 @@ def compute_ab_statistics(logs: list[dict[str, str]]) -> dict[str, Any]:
         "gemini_wins": g_wins,
         "qlora_rate": round(q_wins / max(1, total) * 100, 1),
         "gemini_rate": round(g_wins / max(1, total) * 100, 1),
-        "chi2_p_value": round(float(p_value), 4),
+        "chi2_p_value": round(chi2_p, 4),
+        "binom_p_value": round(binom_p, 4),
+        "small_sample_warning": total < 10,
         "prob_gemini_better": round(prob_g_beats_q * 100, 1),
         "prob_qlora_better": round(prob_q_beats_g * 100, 1),
     }
@@ -124,7 +132,8 @@ def generate_markdown_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> str:
             f"- 総投票数: **{ab_stats['total_votes']} 件**",
             f"- QLoRA 独自モデル勝率: **{ab_stats['qlora_rate']}%** ({ab_stats['qlora_wins']}勝)",
             f"- Gemini API 勝率: **{ab_stats['gemini_rate']}%** ({ab_stats['gemini_wins']}勝)",
-            f"- カイ二乗検定 p 値: **{ab_stats['chi2_p_value']}**",
+            f"- 1標本カイ二乗適合度検定 p 値: **{ab_stats['chi2_p_value']}**",
+            f"- 厳密二項検定 p 値（小標本対応）: **{ab_stats['binom_p_value']}**",
             f"- ベイズ事後確率 P(Gemini > QLoRA): **{ab_stats['prob_gemini_better']}%**",
             "",
             "## 4. 次回企画アクション案",
@@ -143,10 +152,10 @@ def answer_guide_bot(query: str) -> str:
     if "pulp" in q or "遺伝" in q or "最適" in q:
         return "「最適化 ＆ ペルソナAI」タブでは、トークン予算と表示枠の制約下で熱量と多様性を最大化するコメント群を、PuLP（厳密解）と遺伝的アルゴリズム（GA）で同時比較できます。"
     if "a/b" in q or "ab" in q or "ベイズ" in q or "ucb" in q:
-        return "「A/Bテスト ＆ レポート」タブで優れた要約を選ぶと、モデル名が事後開示され、カイ二乗検定とベイズ勝率が更新されます。サイドバーに認証トークンを入れれば Cloud Run / Firestore の UCB 報酬もリアルタイム更新されます。"
+        return "「A/Bテスト ＆ レポート」タブで優れた要約を選ぶと、モデル名が事後開示され、1標本カイ二乗適合度検定・厳密二項検定・ベイズ勝率が更新されます。サイドバーに認証トークンを入れれば Cloud Run / Firestore の UCB 報酬もリアルタイム更新されます。"
     if "レポート" in q or "出力" in q or "ダウンロード" in q:
         return "「A/Bテスト ＆ レポート」タブの「Markdown レポートをダウンロード」ボタンから、KPI・上位コメント・統計検定結果をまとめたレポートをワンクリックで保存できます。"
-    return "このスタジオでは ①コメントの島探索、②KPI分解＆ジャーニー分析、③PuLP/GA最適化＆ペルソナインタビュー、④ブラインドA/Bテスト＆レポート出力 を一連の画面で実行できます。知りたい機能名（例: UMAP / PuLP / A/Bテスト / レポート）を入力してください。"
+    return "このスタジオでは ①コメントの島探索、②KPI分解＆ジャーニー分析、③PuLP/GA最適化＆チャット型ペルソナインタビュー、④ブラインドA/Bテスト＆レポート出力 を一連の画面で実行できます。知りたい機能名（例: UMAP / PuLP / A/Bテスト / レポート）を入力してください。"
 
 
 def render_ab_report_tab(df: pd.DataFrame) -> None:
@@ -180,11 +189,15 @@ def render_ab_report_tab(df: pd.DataFrame) -> None:
         st.session_state["ab_order_swapped"] = random.choice([True, False])
 
     stats = compute_ab_statistics(st.session_state["ab_logs"])
-    m1, m2, m3, m4 = st.columns(4)
+    m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("総投票数", f"{stats['total_votes']} 件")
     m2.metric("QLoRA 勝率", f"{stats['qlora_rate']}% ({stats['qlora_wins']}勝)")
     m3.metric("Gemini API 勝率", f"{stats['gemini_rate']}% ({stats['gemini_wins']}勝)")
-    m4.metric("カイ二乗検定 p 値", f"{stats['chi2_p_value']}")
+    m4.metric("カイ二乗適合度 p 値", f"{stats['chi2_p_value']}")
+    m5.metric("厳密二項検定 p 値", f"{stats['binom_p_value']}")
+
+    if stats["small_sample_warning"]:
+        st.caption("※ 投票数 10 件未満（期待度数 < 5）のため、カイ二乗近似より **厳密二項検定 p 値** および **ベイズ事後確率** を主指標として参照してください。")
 
     fig_bayes = go.Figure(
         data=[

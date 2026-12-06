@@ -1,0 +1,33 @@
+name: Step4 Streamlit UI QA Player Bot
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "streamlit_app/**"
+      - "tests/test_streamlit_player_bot.py"
+      - ".github/workflows/ui_qa_bot.yml"
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  ui-qa-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Streamlit UI dependencies & pytest
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r streamlit_app/requirements.txt pytest
+
+      - name: Run Streamlit AppTest QA Player Bot (zero skips)
+        run: |
+          python -m pytest tests/test_streamlit_player_bot.py -v

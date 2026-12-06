@@ -39,17 +39,14 @@ def solve_portfolio_pulp(
     clusters = sorted(pool["cluster"].unique().tolist())
     y = {c: pulp.LpVariable(f"y_{c}", cat="Binary") for c in clusters}
 
-    # 目的関数: 選択コメントの熱量総和 + カバーしたクラスター数 × 多様性ボーナス
     prob += (
         pulp.lpSum(float(pool.loc[i, "heat_score"]) * x[i] for i in range(n))
         + pulp.lpSum(diversity_bonus * y[c] for c in clusters)
     )
 
-    # 制約1: 表示枠上限 / 制約2: LLM トークン予算上限
     prob += pulp.lpSum(x) <= max_items
     prob += pulp.lpSum(int(pool.loc[i, "token_cost"]) * x[i] for i in range(n)) <= max_tokens
 
-    # 制約3: クラスターカバー定義
     for c in clusters:
         idxs = pool.index[pool["cluster"] == c].tolist()
         prob += y[c] <= pulp.lpSum(x[i] for i in idxs)
@@ -91,7 +88,6 @@ def solve_portfolio_ga(
     clusters = pool["cluster"].to_numpy()
 
     def repair(chrom: np.ndarray) -> np.ndarray:
-        """制約違反（件数・トークン超過）を低効率アイテムから落として修復"""
         c = chrom.copy()
         while c.sum() > max_items or int((c * tokens).sum()) > max_tokens:
             ones = np.where(c == 1)[0]
@@ -108,7 +104,6 @@ def solve_portfolio_ga(
             return 0.0
         return float(heats[ones].sum()) + diversity_bonus * float(len(set(clusters[ones])))
 
-    # 初期集団生成
     population = []
     for _ in range(pop_size):
         chrom = (rng.random(n) < min(0.35, max_items / max(n, 1))).astype(int)
@@ -124,7 +119,6 @@ def solve_portfolio_ga(
             best_fit = float(scores[order[0]])
             best_chrom = population[order[0]].copy()
 
-        # エリート保存 + トーナメント選択・一点交叉・突然変異
         next_pop = [population[order[0]].copy(), population[order[1]].copy()]
         while len(next_pop) < pop_size:
             p1_idx = int(rng.choice(order[: max(4, pop_size // 2)]))
@@ -151,26 +145,38 @@ def solve_portfolio_ga(
     }
 
 
-def recommend_islands_bayesian(df: pd.DataFrame, kappa: float = 1.2) -> pd.DataFrame:
+def recommend_islands_bayesian(
+    df: pd.DataFrame,
+    kappa: float = 1.2,
+    island_feedback: dict[int, dict[str, float]] | None = None,
+) -> pd.DataFrame:
     """
-    ベイズ最適化の獲得関数（UCB / 対立度ボーナス）で注目すべき「島」を自動推薦。
-    - 深い共感の島: 平均いいね・感情スコアが高い
-    - 意見対立の島: 感情分散（std）と返信数が多い
+    ベイズ最適化の獲得関数（UCB / クリック報酬更新付き）で注目すべき「島」を動的推薦。
+    - 事前特徴（平均いいね・返信数・感情分散）に加え、ユーザーの深掘りクリック報酬を事後平均へ反映。
     """
+    feedback = island_feedback or {}
+    total_clicks = sum(int(v.get("clicks", 0)) for v in feedback.values())
     rows = []
     total_n = max(1, len(df))
+
     for cid, grp in df.groupby("cluster"):
-        label = grp["cluster_label"].iloc[0] if "cluster_label" in grp.columns else f"島{cid}"
+        cid_int = int(cid)
+        label = grp["cluster_label"].iloc[0] if "cluster_label" in grp.columns else f"島{cid_int}"
         n = len(grp)
         mean_like = float(grp["like_count"].mean())
         mean_reply = float(grp["reply_count"].mean())
         mean_sent = float(grp["sentiment"].mean())
         sent_std = float(grp["sentiment"].std(ddof=0)) if n > 1 else 0.0
 
-        # 獲得関数: 期待価値（熱量＋議論活性） + kappa * 探索不確実性（UCB）
-        exploitation = math.log1p(mean_like) * 0.6 + mean_reply * 0.4 + sent_std * 3.0
-        exploration = kappa * math.sqrt(math.log(total_n + 1) / max(1, n))
-        ucb_acquisition = exploitation + exploration
+        prior_value = math.log1p(mean_like) * 0.55 + mean_reply * 0.35 + sent_std * 2.5
+
+        fb = feedback.get(cid_int, {"clicks": 0, "reward_sum": 0.0})
+        clicks = int(fb.get("clicks", 0))
+        reward_sum = float(fb.get("reward_sum", 0.0))
+        posterior_mean = (prior_value * 2.0 + reward_sum * 3.0) / (2.0 + clicks)
+
+        exploration = kappa * math.sqrt(math.log(total_n + total_clicks + 2) / (1.0 + clicks + n * 0.05))
+        ucb_acquisition = posterior_mean + exploration
 
         if sent_std >= 0.095 or mean_reply >= 1.8:
             island_type = "🔥 意見対立・議論の島"
@@ -181,13 +187,13 @@ def recommend_islands_bayesian(df: pd.DataFrame, kappa: float = 1.2) -> pd.DataF
 
         rows.append(
             {
-                "cluster": cid,
+                "cluster": cid_int,
                 "島ラベル": label,
                 "タイプ判定": island_type,
                 "コメント数": n,
                 "平均いいね": round(mean_like, 1),
-                "平均返信数": round(mean_reply, 2),
                 "感情標準偏差(対立度)": round(sent_std, 3),
+                "深掘り学習回数": clicks,
                 "ベイズ獲得スコア(UCB)": round(ucb_acquisition, 3),
             }
         )

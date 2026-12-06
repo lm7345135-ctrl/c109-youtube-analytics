@@ -8,11 +8,12 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 
+from ab_testing_report import render_ab_report_tab
 from optimizers import recommend_islands_bayesian, solve_portfolio_ga, solve_portfolio_pulp
 from persona_ai import answer_as_persona, explain_multilingual_context
-from ab_testing_report import render_ab_report_tab
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+APP_DIR = Path(__file__).resolve().parent
 OUTPUTS_DIR = ROOT_DIR / "data" / "outputs"
 
 st.set_page_config(
@@ -48,10 +49,33 @@ def check_access_gate() -> bool:
     return False
 
 
+def _normalize_cluster_df(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    if "cluster" not in out.columns:
+        out["cluster"] = 0
+    if "like_count" not in out.columns:
+        out["like_count"] = 0
+    if "reply_count" not in out.columns:
+        out["reply_count"] = 0
+    if "text" not in out.columns:
+        for col in ["comment_text", "text_display", "body"]:
+            if col in out.columns:
+                out["text"] = out[col].astype(str)
+                break
+        else:
+            out["text"] = out.iloc[:, 0].astype(str)
+    if "sentiment" not in out.columns:
+        out["sentiment"] = 0.75
+    if "cluster_label" not in out.columns:
+        out["cluster_label"] = out["cluster"].apply(lambda c: f"島{c}")
+    return out
+
+
 @st.cache_data(ttl=300)
-def load_cluster_dataset() -> tuple[pd.DataFrame, str]:
-    """Step 3 の UMAP/HDBSCAN 出力 CSV があれば実データを読み込み、なければデモデータを生成"""
+def load_cluster_dataset() -> tuple[pd.DataFrame, str, bool]:
+    """Step 3 の実データ CSV（リポジトリ内 / 出力フォルダ / 外部URL）を優先読込し、未配置時のみフォールバック"""
     candidates = [
+        APP_DIR / "data" / "clustered_comments.csv",
         OUTPUTS_DIR / "nlp" / "clustered_comments.csv",
         OUTPUTS_DIR / "clustered_comments.csv",
     ]
@@ -59,17 +83,21 @@ def load_cluster_dataset() -> tuple[pd.DataFrame, str]:
         if path.exists():
             df = pd.read_csv(path)
             if {"umap_x", "umap_y"}.issubset(df.columns):
-                if "cluster" not in df.columns:
-                    df["cluster"] = 0
-                if "like_count" not in df.columns:
-                    df["like_count"] = 0
-                if "reply_count" not in df.columns:
-                    df["reply_count"] = 0
-                if "text" not in df.columns:
-                    df["text"] = df.iloc[:, 0].astype(str)
-                if "sentiment" not in df.columns:
-                    df["sentiment"] = 0.75
-                return df, f"実データ読込: {path.relative_to(ROOT_DIR)}"
+                return _normalize_cluster_df(df), f"実データ読込: {path.relative_to(ROOT_DIR)}", True
+
+    data_url = os.getenv("CLUSTER_DATA_URL", "").strip()
+    if not data_url:
+        try:
+            data_url = str(st.secrets.get("CLUSTER_DATA_URL", "")).strip()
+        except Exception:
+            data_url = ""
+    if data_url:
+        try:
+            df = pd.read_csv(data_url)
+            if {"umap_x", "umap_y"}.issubset(df.columns):
+                return _normalize_cluster_df(df), f"実データ読込（Remote）: {data_url}", True
+        except Exception:
+            pass
 
     rng = np.random.default_rng(42)
     topics = [
@@ -124,7 +152,7 @@ def load_cluster_dataset() -> tuple[pd.DataFrame, str]:
                     "fan_segment": rng.choice(["新規ファン", "コアファン", "離脱予備軍"], p=[0.35, 0.48, 0.17]),
                 }
             )
-    return pd.DataFrame(rows), "デモデータ（Step 3 出力未配置時の自動フォールバック）"
+    return pd.DataFrame(rows), "デモデータ（streamlit_app/data/clustered_comments.csv 配置で実データへ自動切替）", False
 
 
 def filter_comments(df: pd.DataFrame, min_likes: int, query: str, mode: str) -> pd.DataFrame:
@@ -145,8 +173,16 @@ def filter_comments(df: pd.DataFrame, min_likes: int, query: str, mode: str) -> 
     return filtered
 
 
-def render_island_tab(df: pd.DataFrame, source_note: str) -> None:
-    st.caption(f"データソース: {source_note}")
+def render_island_tab(df: pd.DataFrame, source_note: str, is_real: bool) -> None:
+    if is_real:
+        st.success(f"データソース: {source_note}")
+    else:
+        st.caption(f"データソース: {source_note}")
+
+    if "fast_path_result" in st.session_state:
+        with st.expander("⚡ 直近の Cloud Run Fast Path 即時解析レスポンス", expanded=True):
+            st.json(st.session_state["fast_path_result"])
+
     c1, c2, c3 = st.columns([2, 2, 1])
     with c1:
         max_like = int(df["like_count"].max()) if len(df) else 100
@@ -193,32 +229,38 @@ def render_island_tab(df: pd.DataFrame, source_note: str) -> None:
 
 def render_kpi_journey_tab(df: pd.DataFrame) -> None:
     st.subheader("KPIツリー分解：エンゲージメント総量モデル")
-    impressions = max(10000, len(df) * 180)
-    comment_rate = len(df) / impressions
+    total_likes = int(df["like_count"].sum()) if len(df) else 0
+    # 実測コメント数・いいね総数ベースで分解（インプレッションは視聴率モデルからの推定値であることを明示）
+    est_impressions = max(10000, len(df) * 150 + total_likes * 5)
+    comment_rate = len(df) / est_impressions
     positive_rate = float((df["sentiment"] >= 0.7).mean()) if len(df) else 0.0
     reply_chain_rate = float((df["reply_count"] >= 2).mean()) if len(df) else 0.0
-    engagement_score = impressions * comment_rate * positive_rate * (1.0 + reply_chain_rate)
+    engagement_score = est_impressions * comment_rate * positive_rate * (1.0 + reply_chain_rate)
 
     k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("推定インプレッション", f"{impressions:,}")
-    k2.metric("コメント率", f"{comment_rate * 100:.2f}%")
-    k3.metric("ポジティブ共感率", f"{positive_rate * 100:.1f}%")
-    k4.metric("返信連鎖率（2件以上）", f"{reply_chain_rate * 100:.1f}%")
+    k1.metric("推定インプレッション", f"{est_impressions:,}")
+    k2.metric("コメント率（対推定）", f"{comment_rate * 100:.2f}%")
+    k3.metric("ポジティブ共感率（実測）", f"{positive_rate * 100:.1f}%")
+    k4.metric("返信連鎖率（実測・2件+）", f"{reply_chain_rate * 100:.1f}%")
     k5.metric("総合エンゲージメント指数", f"{engagement_score:.1f}")
+
+    # 実データのいいね・返信・感情分布から動的にファネルとセグメントを算出
+    active_repliers = int((df["reply_count"] >= 1).sum())
+    core_fans = int(((df["like_count"] >= df["like_count"].median()) & (df["sentiment"] >= 0.7)).sum()) if len(df) else 0
+    churn_risk = int((df["sentiment"] < 0.6).sum())
+    new_fans = max(0, len(df) - core_fans - churn_risk)
 
     left, right = st.columns(2)
     with left:
-        if "fan_segment" in df.columns:
-            seg_counts = df["fan_segment"].value_counts().reset_index()
-            seg_counts.columns = ["セグメント", "人数"]
-        else:
-            seg_counts = pd.DataFrame({"セグメント": ["新規ファン", "コアファン", "離脱予備軍"], "人数": [35, 48, 17]})
-        fig_seg = px.pie(seg_counts, names="セグメント", values="人数", hole=0.45, title="ファン層セグメント構成比")
+        seg_counts = pd.DataFrame(
+            {"セグメント": ["コアファン（高共感・高反応）", "新規・一般ファン", "離脱予備軍（低共感）"], "人数": [core_fans, new_fans, churn_risk]}
+        )
+        fig_seg = px.pie(seg_counts, names="セグメント", values="人数", hole=0.45, title="データ駆動ファン層セグメント構成比")
         st.plotly_chart(fig_seg, use_container_width=True)
 
     with right:
-        stages = ["1. 初見認知（視聴）", "2. 初コメント投稿", "3. 継続・返信交流", "4. コアファン定着", "5. 離脱予備軍（要フォロー）"]
-        values = [impressions, len(df), int(len(df) * 0.62), int(len(df) * 0.48), int(len(df) * 0.17)]
+        stages = ["1. 推定視聴（インプレッション）", "2. コメント投稿（実測）", "3. 返信交流あり（実測）", "4. コアファン定着（実測）", "5. 離脱予備軍（要フォロー）"]
+        values = [est_impressions, len(df), active_repliers, core_fans, churn_risk]
         fig_funnel = go.Figure(go.Funnel(y=stages, x=values, textinfo="value+percent initial"))
         fig_funnel.update_layout(title="カスタマージャーニー・ファネル可視化")
         st.plotly_chart(fig_funnel, use_container_width=True)
@@ -234,6 +276,36 @@ def render_fast_path_sidebar() -> None:
     id_token = st.sidebar.text_input("Bearer トークン（IAM認証時・任意）", type="password")
     st.session_state["cloud_run_url"] = service_url
     st.session_state["cloud_run_token"] = id_token
+
+    video_url = st.sidebar.text_input("YouTube 動画 URL / ID（即時解析）", placeholder="https://www.youtube.com/watch?v=...")
+    if st.sidebar.button("Fast Path 即時解析を実行", type="primary"):
+        if not video_url.strip():
+            st.sidebar.warning("動画 URL または ID を入力してください。")
+        else:
+            headers = {"Authorization": f"Bearer {id_token}"} if id_token.strip() else {}
+            try:
+                resp = requests.post(
+                    f"{service_url.rstrip('/')}/analyze",
+                    headers=headers,
+                    json={"video_url": video_url.strip(), "max_results": 20},
+                    timeout=20,
+                )
+                if resp.status_code == 404:
+                    resp = requests.get(
+                        f"{service_url.rstrip('/')}/",
+                        headers=headers,
+                        params={"video_url": video_url.strip()},
+                        timeout=20,
+                    )
+                if resp.status_code == 200:
+                    st.session_state["fast_path_result"] = resp.json()
+                    st.sidebar.success("Fast Path 即時解析が完了しました（Tab 1 上部に表示）。")
+                else:
+                    st.sidebar.warning(f"HTTP {resp.status_code}: IAM認証トークンが必要な場合は入力してください。")
+            except Exception as e:
+                st.sidebar.error(f"Fast Path 接続エラー: {e}")
+
+    st.sidebar.divider()
     if st.sidebar.button("MLOps ルーター状態を取得"):
         headers = {"Authorization": f"Bearer {id_token}"} if id_token.strip() else {}
         try:
@@ -249,6 +321,11 @@ def render_fast_path_sidebar() -> None:
 
 
 def render_opt_persona_tab(df: pd.DataFrame) -> None:
+    if "island_feedback" not in st.session_state:
+        st.session_state["island_feedback"] = {}
+    if "persona_chat" not in st.session_state:
+        st.session_state["persona_chat"] = []
+
     st.subheader("1. 数理最適化（PuLP）vs 遺伝的アルゴリズム（GA）代表コメント抽出")
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -286,26 +363,54 @@ def render_opt_persona_tab(df: pd.DataFrame) -> None:
         st.dataframe(pulp_res["selected"][cols], use_container_width=True, hide_index=True)
 
     st.divider()
-    st.subheader("2. ベイズ最適化（UCB 獲得関数）による注目「島」レコメンド")
+    st.subheader("2. ベイズ最適化（UCB 獲得関数）による注目「島」レコメンド ＆ クリック学習")
     kappa = st.slider("探索重視度 κ（高いほど未開拓の島を優先）", 0.2, 3.0, 1.2, step=0.2)
-    rec_df = recommend_islands_bayesian(df, kappa=kappa)
+    rec_df = recommend_islands_bayesian(df, kappa=kappa, island_feedback=st.session_state["island_feedback"])
     st.dataframe(rec_df, use_container_width=True, hide_index=True)
+
+    fb_col1, fb_col2 = st.columns([3, 1])
+    cluster_opts = {
+        (df[df["cluster"] == c]["cluster_label"].iloc[0] if "cluster_label" in df.columns else f"島{c}"): int(c)
+        for c in sorted(df["cluster"].unique())
+    }
+    with fb_col1:
+        fb_label = st.selectbox("深掘りして有用だった「島」を選択（UCB 報酬フィードバック）", list(cluster_opts.keys()), key="fb_island_select")
+    with fb_col2:
+        st.write("")
+        if st.button("👍 有用として学習", key="btn_island_feedback", use_container_width=True):
+            cid = cluster_opts[fb_label]
+            cur = st.session_state["island_feedback"].get(cid, {"clicks": 0, "reward_sum": 0.0})
+            st.session_state["island_feedback"][cid] = {
+                "clicks": int(cur["clicks"]) + 1,
+                "reward_sum": float(cur["reward_sum"]) + 1.5,
+            }
+            st.success(f"「{fb_label}」の学習報酬を更新しました（深掘り回数: {st.session_state['island_feedback'][cid]['clicks']}）")
+            st.rerun()
 
     st.divider()
     left, right = st.columns([3, 2])
     with left:
-        st.subheader("3. ファンペルソナ AI「仮想ユーザーインタビュー」")
-        cluster_opts = {
-            (df[df["cluster"] == c]["cluster_label"].iloc[0] if "cluster_label" in df.columns else f"島{c}"): int(c)
-            for c in sorted(df["cluster"].unique())
-        }
-        chosen_label = st.selectbox("インタビュー対象のクラスター（島）", list(cluster_opts.keys()))
+        st.subheader("3. チャット型ファンペルソナ AI「仮想ユーザーインタビュー」")
+        chosen_label = st.selectbox("インタビュー対象のクラスター（島）", list(cluster_opts.keys()), key="persona_island_select")
         chosen_cid = cluster_opts[chosen_label]
-        q = st.text_input("ペルソナへの質問", value="この動画やイベントで一番心が動いたポイントと、次回に期待する企画は？")
-        if st.button("インタビューを実行", type="primary"):
+
+        for msg in st.session_state["persona_chat"][-6:]:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+
+        with st.form("persona_chat_form", clear_on_submit=False):
+            q = st.text_input("ペルソナへの質問", value="この動画やイベントで一番心が動いたポイントと、次回に期待する企画は？")
+            submitted = st.form_submit_button("インタビューを送信", type="primary")
+        if submitted and q.strip():
             res = answer_as_persona(df, chosen_cid, q)
-            st.success(f"応答モード: `{res['mode']}` / 引用根拠: {', '.join(res['citations'])}")
-            st.write(res["answer"])
+            st.session_state["persona_chat"].append({"role": "user", "content": f"【対象: {chosen_label}】{q}"})
+            st.session_state["persona_chat"].append(
+                {
+                    "role": "assistant",
+                    "content": f"{res['answer']}\n\n*応答モード: `{res['mode']}` / 引用根拠: {', '.join(res['citations'])}*",
+                }
+            )
+            st.rerun()
 
     with right:
         st.subheader("4. 多言語・文化文脈ナビゲーション")
@@ -325,25 +430,26 @@ def main() -> None:
     st.caption("Step 4: セキュア分析ダッシュボード・数理最適化・継続的学習（CT）UI層")
 
     render_fast_path_sidebar()
-    df, source_note = load_cluster_dataset()
+    df, source_note, is_real = load_cluster_dataset()
 
     tab1, tab2, tab3, tab4 = st.tabs(
         [
             "🏝️ コメントの島（UMAP）",
             "📈 KPI分解 ＆ ジャーニー",
-            "🧮 最適化 ＆ ペルソナAI（Phase 4-2）",
-            "🧪 A/Bテスト ＆ レポート（Phase 4-3）",
+            "🧮 最適化 ＆ ペルソナAI",
+            "🧪 A/Bテスト ＆ レポート",
         ]
     )
 
     with tab1:
-        render_island_tab(df, source_note)
+        render_island_tab(df, source_note, is_real)
     with tab2:
         render_kpi_journey_tab(df)
     with tab3:
         render_opt_persona_tab(df)
     with tab4:
         render_ab_report_tab(df)
+
 
 if __name__ == "__main__":
     main()
