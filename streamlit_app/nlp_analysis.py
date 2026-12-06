@@ -156,8 +156,76 @@ def extract_stage_keywords(texts: list[str], top_n: int = 4) -> list[str]:
 
 
 def _top_keyword_label(texts: list[str]) -> str:
-    kws = extract_stage_keywords(texts, top_n=2)
+    kws = extract_stage_keywords(texts, top_n=3)
     return "・".join(kws) if kws else "一般トピック"
+
+
+def apply_keyword_island_labels(
+    df: pd.DataFrame,
+    global_keywords: list[str] | None = None,
+    per_cluster_keywords: dict[int, list[str]] | None = None,
+) -> pd.DataFrame:
+    """
+    入力キーワードがある場合は「島X: KW1・KW2・KW3」形式で優先表示し、
+    未入力の場合はそのクラスターの頻出単語を島ラベルに反映する。
+    """
+    out = df.copy()
+    if len(out) == 0 or "cluster" not in out.columns:
+        return out
+
+    g_kws = [k.strip() for k in (global_keywords or []) if k and k.strip()]
+    pc_kws = per_cluster_keywords or {}
+
+    label_map: dict[int, str] = {}
+    for cid, grp in out.groupby("cluster"):
+        cid_int = int(cid)
+        c_kws = [k.strip() for k in pc_kws.get(cid_int, []) if k and k.strip()]
+        active_kws = c_kws if c_kws else g_kws
+
+        if cid_int == -1:
+            if active_kws:
+                label_map[cid_int] = f"島-1: {'・'.join(active_kws[:3])}（独立・その他）"
+            else:
+                label_map[cid_int] = "島-1: 独立・その他（類似度閾値未満）"
+        else:
+            if active_kws:
+                label_map[cid_int] = f"島{cid_int}: {'・'.join(active_kws[:3])}"
+            else:
+                kw = _top_keyword_label(grp["text"].tolist())
+                label_map[cid_int] = f"島{cid_int}: {kw}"
+
+    out["cluster_label"] = out["cluster"].map(label_map)
+    return out
+
+
+def describe_umap_axes(df: pd.DataFrame) -> tuple[str, str]:
+    """
+    UMAP 散布図の横軸（左端 vs 右端）・縦軸（下端 vs 上端）に属するコメント群から
+    頻出ワードを抽出し、具体的な話題名付きの軸ラベルを生成する。
+    """
+    if len(df) < 4 or not {"umap_x", "umap_y", "text"}.issubset(df.columns):
+        return (
+            "横軸（話題の違いが最も大きい方向）",
+            "縦軸（次に話題の違いが大きい方向）",
+        )
+
+    q25_x, q75_x = df["umap_x"].quantile(0.25), df["umap_x"].quantile(0.75)
+    left_kws = extract_stage_keywords(df[df["umap_x"] <= q25_x]["text"].tolist(), top_n=2)
+    right_kws = extract_stage_keywords(df[df["umap_x"] >= q75_x]["text"].tolist(), top_n=2)
+
+    q25_y, q75_y = df["umap_y"].quantile(0.25), df["umap_y"].quantile(0.75)
+    bot_kws = extract_stage_keywords(df[df["umap_y"] <= q25_y]["text"].tolist(), top_n=2)
+    top_kws = extract_stage_keywords(df[df["umap_y"] >= q75_y]["text"].tolist(), top_n=2)
+
+    x_left = "・".join(left_kws) if left_kws else "話題A"
+    x_right = "・".join(right_kws) if right_kws else "話題B"
+    y_bot = "・".join(bot_kws) if bot_kws else "話題C"
+    y_top = "・".join(top_kws) if top_kws else "話題D"
+
+    return (
+        f"横軸（左：{x_left} ⇔ 右：{x_right}）",
+        f"縦軸（下：{y_bot} ⇔ 上：{y_top}）",
+    )
 
 
 def recluster_with_constraints(
@@ -212,16 +280,7 @@ def recluster_with_constraints(
 
     out["context_similarity"] = sims
     out["cluster"] = final_labels
-
-    label_map: dict[int, str] = {}
-    for cid, grp in out.groupby("cluster"):
-        if int(cid) == -1:
-            label_map[int(cid)] = "島-1: 独立・その他（類似度閾値未満）"
-        else:
-            kw = _top_keyword_label(grp["text"].tolist())
-            label_map[int(cid)] = f"島{int(cid)}: {kw}"
-    out["cluster_label"] = out["cluster"].map(label_map)
-    return out
+    return apply_keyword_island_labels(out)
 
 
 def select_top_comments_balanced(df: pd.DataFrame, top_n: int = 15) -> pd.DataFrame:

@@ -266,3 +266,31 @@ def test_ab_action_guide_go_and_wait_signs():
 
     assert "待機" in wait_stats["action_guide"]
     assert "GOサイン" in go_stats["action_guide"]
+
+def test_umap_axis_topic_labels_and_keyword_island_names():
+    """UMAP の横軸・縦軸に具体的な話題名が生成され、入力キーワードが島ラベルへ反映されること"""
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+    import pandas as pd
+    from nlp_analysis import apply_keyword_island_labels, describe_umap_axes
+
+    df = pd.DataFrame(
+        {
+            "cluster": [0, 0, 1, 1],
+            "umap_x": [-2.0, -1.5, 2.0, 2.5],
+            "umap_y": [-1.0, 2.0, -1.5, 1.8],
+            "text": [
+                "ライブ演出と照明が最高",
+                "ライブ演出のカメラワーク神",
+                "ガチャ天井と課金圧がきつい",
+                "ガチャ確率の議論が熱い",
+            ],
+        }
+    )
+    x_lbl, y_lbl = describe_umap_axes(df)
+    assert "左：" in x_lbl and "右：" in x_lbl
+    assert "下：" in y_lbl and "上：" in y_lbl
+
+    labeled = apply_keyword_island_labels(df, per_cluster_keywords={0: ["ライブ", "演出", "照明"]})
+    c0_label = labeled[labeled["cluster"] == 0]["cluster_label"].iloc[0]
+    assert "ライブ・演出・照明" in c0_label

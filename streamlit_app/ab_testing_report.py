@@ -6,7 +6,6 @@ from typing import Any
 import matplotlib
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import requests
 import streamlit as st
 from reportlab.lib.pagesizes import A4
@@ -215,23 +214,24 @@ def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
 
     ax0 = axes[0]
     clusters = sorted(df["cluster"].unique()) if len(df) else []
-    cmap = plt.get_cmap("tab10")
+    palette = ["#E63946", "#1D3557", "#2A9D8F", "#F4A261", "#8338EC", "#00B4D8", "#FF006E", "#8AC926"]
     for idx, cid in enumerate(clusters):
         sub = df[df["cluster"] == cid]
         sizes = np.clip(sub["like_count"].to_numpy(dtype=float) * 0.4 + 25.0, 25.0, 260.0)
+        color = "#B0B7C3" if int(cid) == -1 else palette[idx % len(palette)]
         ax0.scatter(
             sub["umap_x"],
             sub["umap_y"],
             s=sizes,
-            alpha=0.75,
-            color=cmap(idx % 10),
+            alpha=0.8,
+            color=color,
             label=f"Cluster {cid} (n={len(sub)})",
             edgecolors="white",
             linewidths=0.5,
         )
     ax0.set_title("Comment Island Map (2D Projection x Likes)", fontsize=11, fontweight="bold")
-    ax0.set_xlabel("Dim 1")
-    ax0.set_ylabel("Dim 2")
+    ax0.set_xlabel("Axis 1")
+    ax0.set_ylabel("Axis 2")
     ax0.grid(True, linestyle="--", alpha=0.3)
     if clusters:
         ax0.legend(fontsize=8, loc="best")
@@ -239,7 +239,7 @@ def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
     ax1 = axes[1]
     labels = ["QLoRA (Adopted)", "Gemini (Adopted)"]
     vals = [ab_stats["qlora_wins"], ab_stats["gemini_wins"]]
-    bars = ax1.bar(labels, vals, color=["#4C78A8", "#F58518"], width=0.5)
+    bars = ax1.bar(labels, vals, color=["#1D3557", "#F4A261"], width=0.5)
     ax1.set_ylim(0, max(5, max(vals) + 2))
     ax1.set_ylabel("Adoption Count")
     ax1.set_title(
@@ -311,18 +311,20 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
 def answer_guide_bot(query: str) -> str:
     q = query.lower()
     if "島" in q or "umap" in q or "クラスター" in q or "散布図" in q or "軸" in q:
-        return "メイン画面では「話題の近さマップ（UMAP）」と「反応マップ（いいね×返信）」をワンクリック切替できます。全体キーワードと島別キーワードは矛盾しないよう自動で排他ロックされます。"
+        return "メイン画面では『話題の近さマップ（左右・上下の話題軸名つき）』と『反応マップ（いいね×返信）』を切替できます。全体キーワードと島別キーワードは自動で排他ロックされます。"
     if "pulp" in q or "遺伝" in q or "最適" in q or "代表" in q or "記憶" in q:
-        return "メイン画面下の「企画用ベスト引用コメント集」で、各クラスターから最低1件以上ずつ代表コメントを自動抽出でき、好みのバランスを記憶学習できます。"
+        return "メイン画面下の「1. ベスト引用コメント集」で各島から最低1件以上ずつ代表コメントを自動抽出し、好みのバランスを記憶学習できます。PuLP vs GA の解釈ガイドも付いています。"
     if "a/b" in q or "ab" in q or "ベイズ" in q or "要約" in q or "p値" in q:
-        return "メイン画面下の「各クラスター AI要約比較 ＆ ブラインドA/Bテスト」で全島の要約を比較採用できます。詳細パネルでは、AIを本番切替して良いかの『GO / 待機サイン』を統計検定で案内します。"
+        return "メイン画面下の「3. 各クラスター AI要約比較 ＆ ブラインドA/Bテスト」で全島の要約を比較採用できます。詳細パネルの『GO / 待機サイン』で本番AI切替の判断ができます。"
+    if "ペルソナ" in q or "多言語" in q or "海外" in q:
+        return "左サイドバーに「💬 ファンペルソナ AI」と「🌏 多言語・文化文脈ナビ」を常設しています。分析画面を見ながらいつでも仮想インタビューやスラング解説が使えます。"
     if "レポート" in q or "pdf" in q or "png" in q or "保存" in q or "出力" in q:
-        return "左サイドバーの「📥 分析結果の出力・保存」から、Markdown・日本語 PDF・高解像度 PNG（300 DPI）をどの画面からでも保存できます。"
-    return "知りたい機能名（例: `島` / `軸` / `代表コメント` / `要約` / `p値` / `PDF`）を入力してください。この案内ボットは API トークン消費ゼロです。"
+        return "左サイドバーの「📥 分析結果の出力・保存」から、Markdown・日本語 PDF・高解像度 PNG（300 DPI）をワンクリック保存できます。"
+    return "知りたい機能名（例: `島` / `軸` / `代表コメント` / `要約` / `ペルソナ` / `PDF`）を入力してください（APIトークン消費ゼロ）。"
 
 
 def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
-    """全画面共通のサイドバー下部へ「レポート出力」と「操作ガイド Q&A ボット」を常設"""
+    """左サイドバー下部へ「レポート出力」と「操作ガイド Q&A ボット」を常設"""
     _init_ab_state()
     stats = compute_ab_statistics(st.session_state["ab_logs"])
 
@@ -371,11 +373,11 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
         )
 
     with st.sidebar.expander("❓ 操作ガイド Q&A ボット (無料)", expanded=False):
-        guide_q = st.text_input("使い方を質問する", placeholder="例: PDF保存の方法 / p値とは？", key="sb_guide_input")
+        guide_q = st.text_input("使い方を質問する", placeholder="例: PDF保存 / ペルソナAI", key="sb_guide_input")
         if guide_q.strip():
             st.info(answer_guide_bot(guide_q))
         else:
-            st.caption("キーワード例: `島` / `軸` / `代表コメント` / `要約` / `p値` / `PDF`（APIトークン消費ゼロ）")
+            st.caption("キーワード例: `島` / `軸` / `代表コメント` / `要約` / `ペルソナ` / `PDF`")
 
 
 def render_ab_inline_section(df: pd.DataFrame) -> None:
@@ -449,11 +451,11 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
     m2.metric("Gemini (商用AI) 採用回数", f"{stats['gemini_wins']} 回")
     m3.metric("実力差の判定", stats["verdict_ja"])
 
-    # 利用者向けの GO / 待機サイン ＋ PDF 要件の統計検定・ベイズ分析を分かりやすく格納
-    with st.expander("🚦 AI切替のGO / 待機サイン（詳細な統計検定・ベイズ分析）を見る", expanded=False):
+    # 重複するベイズ棒グラフを省き、GO/待機サイン＋3指標メトリクスで簡潔に表示（PDF要件維持）
+    with st.expander("🚦 AI切替のGO / 待機サイン（詳細な統計検定・ベイズ優勢度）を見る", expanded=False):
         st.info(f"**🚦 運用おすすめアクション:** {stats['action_guide']}")
         st.caption(
-            "※ 少ない回数で『こっちのAIが優秀だ』と決めつける失敗（誤判定）を防ぐためのブレーキ指標です。"
+            "※ 少ない回数で『こっちのAIが優秀だ』と決めつける誤判定を防ぐブレーキ指標です。"
             "偶然の偏り確率（p値）が 0.05 を下回ると、確証をもって本番AIを切り替えられます。"
         )
         s1, s2, s3 = st.columns(3)
@@ -472,20 +474,6 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
             f"QLoRA {stats['prob_qlora_better']}% / Gemini {stats['prob_gemini_better']}%",
             help="現時点の採用履歴から見た『どちらが真に強そうか』の優勢バランスです。",
         )
-
-        fig_bayes = go.Figure(
-            data=[
-                go.Bar(
-                    x=["P(QLoRA > Gemini) 独自AI優勢度", "P(Gemini > QLoRA) 商用AI優勢度"],
-                    y=[stats["prob_qlora_better"], stats["prob_gemini_better"]],
-                    text=[f"{stats['prob_qlora_better']}%", f"{stats['prob_gemini_better']}%"],
-                    textposition="auto",
-                    marker_color=["#4C78A8", "#F58518"],
-                )
-            ]
-        )
-        fig_bayes.update_layout(title="ベイズ A/B テスト：現時点の優勢度バランス (%)", yaxis_range=[0, 100], height=240)
-        st.plotly_chart(fig_bayes, use_container_width=True)
 
         top_label = df["cluster_label"].mode().iloc[0] if "cluster_label" in df.columns and len(df) else "ライブ演出"
         sdxl_prompt = (
