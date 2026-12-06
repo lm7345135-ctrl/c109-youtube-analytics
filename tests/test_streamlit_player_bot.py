@@ -311,3 +311,18 @@ def test_reply_sample_dataset_and_hover_wrap():
 
     wrapped = app._wrap_hover_text("あ" * 70, width=30)
     assert "<br>" in wrapped
+
+def test_hover_popup_html_and_stage_top3():
+    """ホバー返信ポップアップHTMLとAI要約列、傾向ワード象徴×上位3件抽出が正常動作すること"""
+    pytest.importorskip("streamlit")
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+    import app
+
+    sample_df = app.build_sample_dataset_with_replies()
+    html_out = app.build_hover_popup_ranking_html(sample_df.head(2), {"島0": "テスト要約文"})
+    assert "c109-popup" in html_out
+    assert "返信上位 3 件" in html_out
+
+    top3 = app.select_stage_representative_top3(sample_df, ["演出", "ライブ"], top_n=3)
+    assert len(top3) == 3
