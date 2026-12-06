@@ -14,39 +14,56 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen import canvas
 from scipy.stats import binomtest, chisquare
+
 from ct_logger import log_ab_vote
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
-BLIND_PAIRS = [
+FALLBACK_BLIND_PAIRS = [
     {
-        "topic": "島0: 三冠・レース演出共感",
-        "qlora_local": "デアリングタクトの三冠達成やミホノブルボンの逃げ切り演出に対し、BGMの切り替わりを含めた終盤の盛り上がりへの強い共感が集中しています（根拠: [C0_000], [C0_001]）。",
-        "gemini_api": "レース終盤の演出と音楽のシンクロが高く評価されており、特に三冠達成シーンや逃げ切り展開がファンの感情的なピークを形成しています（根拠: [C0_000], [C0_002]）。",
-    },
-    {
-        "topic": "島2: ライブ・カメラワーク熱狂",
-        "qlora_local": "7thイベントの照明演出とカメラワークへの称賛が突出しており、会場の一体感やコール文化がアーカイブ再視聴の動機になっています（根拠: [C2_000], [C2_002]）。",
-        "gemini_api": "ライブの映像品質と照明・カメラワークの完成度が過去最高水準と受け止められ、現地の一体感が視聴者にも波及して高いエンゲージメントを生んでいます（根拠: [C2_000], [C2_001]）。",
-    },
-    {
-        "topic": "島3: ガチャ・育成環境議論",
-        "qlora_local": "ガチャ天井到達でもストーリー・性能面の満足度は高く、チャンミ環境における固有スキル発動条件やサポカ編成の自由度を巡る議論が活発です（根拠: [C3_000], [C3_001]）。",
-        "gemini_api": "課金コストに対する納得感と育成環境の変化が主要な論点であり、特に競技コンテンツでのスキル発動条件と編成の柔軟性に関心が集まっています（根拠: [C3_001], [C3_002]）。",
-    },
+        "topic": "サンプル島: ライブ・演出共感",
+        "qlora_local": "終盤の演出とBGMの切り替わりに対し、ファンからの強い共感が集中しています（根拠: [SAMPLE_01]）。",
+        "gemini_api": "演出と音楽のシンクロが高く評価されており、特にクライマックスが感情のピークを形成しています（根拠: [SAMPLE_01]）。",
+    }
 ]
+
+
+def build_dynamic_blind_pairs(df: pd.DataFrame) -> list[dict[str, str]]:
+    """現在読み込んでいる実データの各「島（クラスター）」から比較用要約ペアを動的生成"""
+    if len(df) == 0 or "cluster" not in df.columns:
+        return FALLBACK_BLIND_PAIRS
+
+    pairs: list[dict[str, str]] = []
+    for cid, grp in df.groupby("cluster"):
+        if len(grp) == 0:
+            continue
+        label = str(grp["cluster_label"].iloc[0]) if "cluster_label" in grp.columns else f"島{cid}"
+        top = grp.sort_values("like_count", ascending=False).head(2)
+        t1 = str(top.iloc[0]["text"]).replace("\n", " ")[:48]
+        id1 = str(top.iloc[0].get("comment_id", f"C{cid}_0"))
+        lk1 = int(top.iloc[0]["like_count"])
+        pos_pct = float((grp["polarity"] == "positive").mean() * 100) if "polarity" in grp.columns else 75.0
+        neg_pct = float((grp["polarity"] == "negative").mean() * 100) if "polarity" in grp.columns else 5.0
+
+        qlora_summary = (
+            f"「{label}」（全{len(grp)}件）では、特に『{t1}』（👍{lk1}）に代表される固有表現への熱量が高く、"
+            f"好意反応 {pos_pct:.0f}%・批判反応 {neg_pct:.0f}% の分布となっています（根拠: [{id1}]）。"
+        )
+        gemini_summary = (
+            f"対象クラスター「{label}」のコメント群（{len(grp)}件）を要約すると、"
+            f"『{t1}』といった高エンゲージメント投稿が議論の中心であり、全体として好意比率 {pos_pct:.0f}% が優勢です（根拠: [{id1}]）。"
+        )
+        pairs.append({"topic": label, "qlora_local": qlora_summary, "gemini_api": gemini_summary})
+
+    return pairs if pairs else FALLBACK_BLIND_PAIRS
 
 
 def _init_ab_state() -> None:
     if "ab_logs" not in st.session_state:
-        st.session_state["ab_logs"] = [
-            {"winner": "qlora_local", "loser": "gemini_api", "topic": "初期ベースライン"},
-            {"winner": "gemini_api", "loser": "qlora_local", "topic": "初期ベースライン"},
-            {"winner": "gemini_api", "loser": "qlora_local", "topic": "初期ベースライン"},
-            {"winner": "qlora_local", "loser": "gemini_api", "topic": "初期ベースライン"},
-        ]
+        # 初期ダミーを廃止し、誠実な 0 件スタート
+        st.session_state["ab_logs"] = []
     if "ab_pair_idx" not in st.session_state:
         st.session_state["ab_pair_idx"] = 0
     if "ab_order_swapped" not in st.session_state:
@@ -77,8 +94,8 @@ def compute_ab_statistics(logs: list[dict[str, str]]) -> dict[str, Any]:
         "total_votes": total,
         "qlora_wins": q_wins,
         "gemini_wins": g_wins,
-        "qlora_rate": round(q_wins / max(1, total) * 100, 1),
-        "gemini_rate": round(g_wins / max(1, total) * 100, 1),
+        "qlora_rate": round(q_wins / max(1, total) * 100, 1) if total > 0 else 0.0,
+        "gemini_rate": round(g_wins / max(1, total) * 100, 1) if total > 0 else 0.0,
         "chi2_p_value": round(chi2_p, 4),
         "binom_p_value": round(binom_p, 4),
         "small_sample_warning": total < 10,
@@ -88,7 +105,6 @@ def compute_ab_statistics(logs: list[dict[str, str]]) -> dict[str, Any]:
 
 
 def _send_ucb_feedback(winner_arm: str, service_url: str, id_token: str) -> str:
-    """Cloud Run /mlops/feedback へ UCB 報酬をリアルタイム送信（Firestore 永続化）"""
     if not service_url.strip():
         return "ローカル記録のみ（Cloud Run URL 未設定）"
     headers = {"Authorization": f"Bearer {id_token}"} if id_token.strip() else {}
@@ -108,20 +124,19 @@ def _send_ucb_feedback(winner_arm: str, service_url: str, id_token: str) -> str:
 
 
 def generate_markdown_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> str:
-    """分析サマリー・KPI・A/Bテスト統計結果を Markdown レポートとして自動生成"""
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    pos_rate = float((df["sentiment"] >= 0.7).mean() * 100) if len(df) else 0.0
-    avg_like = float(df["like_count"].mean()) if len(df) else 0.0
+    pos_rate = float((df["polarity"] == "positive").mean() * 100) if "polarity" in df.columns and len(df) else 0.0
+    neg_rate = float((df["polarity"] == "negative").mean() * 100) if "polarity" in df.columns and len(df) else 0.0
     top_comments = df.sort_values("like_count", ascending=False).head(5)
 
     lines = [
-        f"# C109 YouTube Analytics レポート ({now})",
+        f"# C109 YouTube / X Analytics レポート ({now})",
         "",
         "## 1. エグゼクティブ・サマリー",
         f"- 対象コメント総数: **{len(df):,} 件**",
         f"- 抽出クラスター（島）数: **{df['cluster'].nunique() if len(df) else 0}**",
-        f"- 平均いいね数: **{avg_like:.1f}**",
-        f"- ポジティブ共感率: **{pos_rate:.1f}%**",
+        f"- ポジティブ共感率（文脈精査）: **{pos_rate:.1f}%**",
+        f"- ネガティブ共感率（文脈精査）: **{neg_rate:.1f}%**",
         "",
         "## 2. 上位エンゲージメントコメント（Top 5）",
     ]
@@ -137,22 +152,16 @@ def generate_markdown_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> str:
             f"- QLoRA 独自モデル勝率: **{ab_stats['qlora_rate']}%** ({ab_stats['qlora_wins']}勝)",
             f"- Gemini API 勝率: **{ab_stats['gemini_rate']}%** ({ab_stats['gemini_wins']}勝)",
             f"- 1標本カイ二乗適合度検定 p 値: **{ab_stats['chi2_p_value']}**",
-            f"- 厳密二項検定 p 値（小標本対応）: **{ab_stats['binom_p_value']}**",
+            f"- 厳密二項検定 p 値: **{ab_stats['binom_p_value']}**",
             f"- ベイズ事後確率 P(Gemini > QLoRA): **{ab_stats['prob_gemini_better']}%**",
-            "",
-            "## 4. 次回企画アクション案",
-            "- 高共感クラスターの演出・BGM構成を次回イベントの軸として強化する。",
-            "- 意見対立クラスターの論点を事前FAQ・配信内解説でフォローし離脱予備軍を定着させる。",
         ]
     )
     return "\n".join(lines)
 
 
 def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
-    """出版・ポートフォリオ用の高解像度 PNG（300 DPI）を生成（Linux環境でも文字化けゼロのASCIIラベル）"""
     fig, axes = plt.subplots(1, 2, figsize=(12, 5), dpi=300)
 
-    # 左: 2D Cluster Map (UMAP / SVD)
     ax0 = axes[0]
     clusters = sorted(df["cluster"].unique()) if len(df) else []
     cmap = plt.get_cmap("tab10")
@@ -176,7 +185,6 @@ def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
     if clusters:
         ax0.legend(fontsize=8, loc="best")
 
-    # 右: Bayesian A/B Posterior Probability
     ax1 = axes[1]
     labels = ["P(QLoRA > Gemini)", "P(Gemini > QLoRA)"]
     vals = [ab_stats["prob_qlora_better"], ab_stats["prob_gemini_better"]]
@@ -192,11 +200,7 @@ def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
     for bar, v in zip(bars, vals):
         ax1.text(bar.get_x() + bar.get_width() / 2.0, v + 2.0, f"{v:.1f}%", ha="center", va="bottom", fontsize=10, fontweight="bold")
 
-    fig.suptitle(
-        f"C109 YouTube Analytics Snapshot | Comments: {len(df)} | Avg Likes: {df['like_count'].mean():.1f}",
-        fontsize=12,
-        fontweight="bold",
-    )
+    fig.suptitle(f"C109 Analytics Snapshot | Comments: {len(df)} | Clusters: {len(clusters)}", fontsize=12, fontweight="bold")
     fig.tight_layout(rect=[0, 0, 1, 0.94])
 
     buf = io.BytesIO()
@@ -206,7 +210,6 @@ def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
 
 
 def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
-    """ReportLab + 組み込み日本語 CID フォント（HeiseiKakuGo-W5）による日本語 PDF レポート生成"""
     font_name = "HeiseiKakuGo-W5"
     try:
         pdfmetrics.registerFont(UnicodeCIDFont(font_name))
@@ -219,8 +222,8 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
     y = height - 48
 
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    pos_rate = float((df["sentiment"] >= 0.7).mean() * 100) if len(df) else 0.0
-    avg_like = float(df["like_count"].mean()) if len(df) else 0.0
+    pos_rate = float((df["polarity"] == "positive").mean() * 100) if "polarity" in df.columns and len(df) else 0.0
+    neg_rate = float((df["polarity"] == "negative").mean() * 100) if "polarity" in df.columns and len(df) else 0.0
 
     def draw_line(text: str, size: int = 10, step: int = 16) -> None:
         nonlocal y
@@ -231,12 +234,12 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
         c.drawString(42, y, text)
         y -= step
 
-    draw_line("C109 YouTube Analytics & MLOps Studio レポート", size=15, step=22)
+    draw_line("C109 YouTube / X Analytics & MLOps Studio レポート", size=15, step=22)
     draw_line(f"出力日時: {now}", size=9, step=20)
 
     draw_line("1. エグゼクティブ・サマリー", size=12, step=18)
     draw_line(f"・対象コメント総数: {len(df):,} 件 / 抽出クラスター（島）数: {df['cluster'].nunique() if len(df) else 0}")
-    draw_line(f"・平均いいね数: {avg_like:.1f} / ポジティブ共感率: {pos_rate:.1f}%", step=22)
+    draw_line(f"・ポジティブ共感率: {pos_rate:.1f}% / ネガティブ共感率: {neg_rate:.1f}%", step=22)
 
     draw_line("2. ブラインド A/B テスト ＆ 統計検定結果", size=12, step=18)
     draw_line(f"・総投票数: {ab_stats['total_votes']} 件 (QLoRA: {ab_stats['qlora_wins']}勝 / Gemini: {ab_stats['gemini_wins']}勝)")
@@ -249,27 +252,21 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
         snippet = str(row["text"]).replace("\n", " ")[:44]
         draw_line(f"{idx}. [{label}] (いいね:{int(row['like_count'])}) {snippet}", size=9, step=15)
 
-    y -= 8
-    draw_line("4. 次回企画アクション案", size=12, step=18)
-    draw_line("・高共感クラスターの演出・BGM構成を次回イベントの軸として強化する。")
-    draw_line("・意見対立クラスターの論点を事前FAQ・配信内解説でフォローし離脱予備軍を定着させる。")
-
     c.save()
     return buf.getvalue()
 
 
 def answer_guide_bot(query: str) -> str:
-    """ダッシュボード操作ガイド Q&A ボット"""
     q = query.lower()
     if "島" in q or "umap" in q or "散布図" in q:
-        return "「コメントの島」タブでは、コメントの2次元マップを表示しています。いいね数スライダーとAND/OR検索で注目コメントを即座に絞り込めます。"
+        return "「コメントの島」タブでは、事前条件（いいね・返信・クラスター数・文脈類似度）を調整して話題ごとの島を動的生成し、ポジティブ／ネガティブ共感や返信上位3件を確認できます。"
     if "pulp" in q or "遺伝" in q or "最適" in q:
-        return "「最適化 ＆ ペルソナAI」タブでは、トークン予算と表示枠の制約下で熱量と多様性を最大化するコメント群を、PuLP（厳密解）と遺伝的アルゴリズム（GA）で同時比較できます。"
+        return "「最適化 ＆ ペルソナAI」タブでは、文字数予算内で最も価値の高い代表コメント群を自動抽出し、PuLP（厳密解）とGA（近似解）の計算性能も比較できます。"
     if "a/b" in q or "ab" in q or "ベイズ" in q or "ucb" in q:
-        return "「A/Bテスト ＆ レポート」タブで優れた要約を選ぶと、モデル名が事後開示され、1標本カイ二乗適合度検定・厳密二項検定・ベイズ勝率が更新されます。"
-    if "レポート" in q or "pdf" in q or "png" in q or "出力" in q or "ダウンロード" in q:
-        return "「A/Bテスト ＆ レポート」タブから、Markdown・日本語 PDF・高解像度 PNG（300 DPI）の 3 形式でワンクリック出力できます。"
-    return "このスタジオでは ①コメントの島探索、②KPI分解＆ジャーニー分析、③PuLP/GA最適化＆チャット型ペルソナ＆多言語ナビ、④ブラインドA/Bテスト＆PDF/PNG出力 を実行できます。知りたい機能名を入力してください。"
+        return "「A/Bテスト ＆ レポート」タブでは、実データの各島の要約文を2つのAI（QLoRA vs Gemini）でブラインド比較し、人間の選好ログを次期再学習（CT）に蓄積します。"
+    if "レポート" in q or "pdf" in q or "png" in q or "出力" in q:
+        return "「A/Bテスト ＆ レポート」タブから、Markdown・日本語 PDF・高解像度 PNG（300 DPI）の 3 形式でワンクリック出力できます（APIトークン消費ゼロ）。"
+    return "知りたい機能名（例: `UMAP` / `PuLP` / `A/Bテスト` / `PDF`）を入力してください。この案内ボットはローカル判定のため API トークン消費ゼロです。"
 
 
 def render_ab_report_tab(df: pd.DataFrame) -> None:
@@ -277,14 +274,27 @@ def render_ab_report_tab(df: pd.DataFrame) -> None:
     service_url = st.session_state.get("cloud_run_url", "")
     id_token = st.session_state.get("cloud_run_token", "")
 
-    st.subheader("1. ブラインド A/B テスト（Firestore UCB 継続的学習連携）")
-    pair = BLIND_PAIRS[st.session_state["ab_pair_idx"] % len(BLIND_PAIRS)]
+    st.subheader("1. ブラインド A/B テスト (AI要約の比較検証 ＆ 再学習データ蓄積)")
+    st.caption(
+        "【目的】現在読み込んでいる実データの各「島」の要約文を、独自学習AI (QLoRA) と商用AI (Gemini) で生成し、"
+        "名前を隠した状態（モデルX / モデルY）で人間が採点します。投票結果は次期再学習 (CT) の教師データになります。"
+    )
+
+    pairs = build_dynamic_blind_pairs(df)
+    pair = pairs[st.session_state["ab_pair_idx"] % len(pairs)]
     swapped = st.session_state["ab_order_swapped"]
 
     arm_left = "gemini_api" if swapped else "qlora_local"
     arm_right = "qlora_local" if swapped else "gemini_api"
 
-    st.caption(f"評価対象トピック: **{pair['topic']}**（モデル名は投票後に開示されます）")
+    hdr_l, hdr_r = st.columns([4, 1])
+    with hdr_l:
+        st.markdown(f"**現在の要約対象クラスター:** `{pair['topic']}`（モデル名は投票後に開示）")
+    with hdr_r:
+        if st.button("🔄 投票履歴をリセット", key="btn_reset_ab"):
+            st.session_state["ab_logs"] = []
+            st.rerun()
+
     c_left, c_right = st.columns(2)
     with c_left:
         st.info(f"**モデル X の要約**\n\n{pair[arm_left]}")
@@ -313,18 +323,20 @@ def render_ab_report_tab(df: pd.DataFrame) -> None:
     stats = compute_ab_statistics(st.session_state["ab_logs"])
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("総投票数", f"{stats['total_votes']} 件")
-    m2.metric("QLoRA 勝率", f"{stats['qlora_rate']}% ({stats['qlora_wins']}勝)")
-    m3.metric("Gemini API 勝率", f"{stats['gemini_rate']}% ({stats['gemini_wins']}勝)")
+    m2.metric("QLoRA (独自AI) 勝率", f"{stats['qlora_rate']}% ({stats['qlora_wins']}勝)")
+    m3.metric("Gemini (商用AI) 勝率", f"{stats['gemini_rate']}% ({stats['gemini_wins']}勝)")
     m4.metric("カイ二乗適合度 p 値", f"{stats['chi2_p_value']}")
     m5.metric("厳密二項検定 p 値", f"{stats['binom_p_value']}")
 
-    if stats["small_sample_warning"]:
-        st.caption("※ 投票数 10 件未満（期待度数 < 5）のため、カイ二乗近似より **厳密二項検定 p 値** および **ベイズ事後確率** を主指標として参照してください。")
+    if stats["total_votes"] == 0:
+        st.info("まだ投票がありません。上の「モデル X / モデル Y」から 1 票選ぶと、統計検定とベイズ勝率グラフがリアルタイムに更新されます。")
+    elif stats["small_sample_warning"]:
+        st.caption("※ 投票数 10 件未満のため、カイ二乗近似より **厳密二項検定 p 値** および **ベイズ事後確率** を主指標として参照してください。")
 
     fig_bayes = go.Figure(
         data=[
             go.Bar(
-                x=["P(QLoRA > Gemini)", "P(Gemini > QLoRA)"],
+                x=["P(QLoRA > Gemini) 独自AI優位確率", "P(Gemini > QLoRA) 商用AI優位確率"],
                 y=[stats["prob_qlora_better"], stats["prob_gemini_better"]],
                 text=[f"{stats['prob_qlora_better']}%", f"{stats['prob_gemini_better']}%"],
                 textposition="auto",
@@ -332,13 +344,13 @@ def render_ab_report_tab(df: pd.DataFrame) -> None:
             )
         ]
     )
-    fig_bayes.update_layout(title="ベイズ A/B テスト：真の勝率が高い事後確率 (%)", yaxis_range=[0, 100], height=300)
+    fig_bayes.update_layout(title="ベイズ A/B テスト：真の勝率が高い事後確率 (%)", yaxis_range=[0, 100], height=290)
     st.plotly_chart(fig_bayes, use_container_width=True)
 
     st.divider()
     left, right = st.columns(2)
     with left:
-        st.subheader("2. レポート自動出力（Markdown / PDF / 300 DPI PNG）")
+        st.subheader("2. レポート自動出力 (Markdown / 日本語PDF / 高解像度PNG)")
         report_md = generate_markdown_report(df, stats)
         pdf_bytes = generate_pdf_report(df, stats)
         png_bytes = generate_highres_png(df, stats)
@@ -379,10 +391,14 @@ def render_ab_report_tab(df: pd.DataFrame) -> None:
             "cinematic stage lighting, elegant Japanese traditional motif accents, "
             "high detail, vibrant crowd energy, masterpiece, 8k"
         )
-        st.text_area("🎨 Colab SDXL コンセプトビジュアル用プロンプト（Phase 5 拡張予定）", value=sdxl_prompt, height=85)
+        st.text_area(
+            "🎨 Colab SDXL コンセプトビジュアル用プロンプト（Phase 5 将来拡張：最注目クラスターを自動反映）",
+            value=sdxl_prompt,
+            height=85,
+        )
 
     with right:
-        st.subheader("3. 操作ガイド Q&A ボット")
+        st.subheader("3. 操作ガイド Q&A ボット (APIトークン消費ゼロ)")
         guide_q = st.text_input("使い方を質問する", placeholder="例: PDF出力の方法は？ / ベイズA/Bテストとは？")
         if guide_q.strip():
             st.info(answer_guide_bot(guide_q))

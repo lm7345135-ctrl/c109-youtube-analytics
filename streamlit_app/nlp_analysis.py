@@ -221,3 +221,39 @@ def parse_top_replies(raw_replies: Any, max_n: int = 3) -> list[dict[str, Any]]:
 
     sorted_items = sorted(items, key=lambda x: int(x.get("like_count", 0) or 0), reverse=True)
     return sorted_items[:max_n]
+
+def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    単発コメントデータから誠実に定量算出できる多面的な特徴量
+    （文字数・感嘆符/絵文字・タイムスタンプ・返信数・文脈極性）に基づき、
+    投稿スタイルを客観分類する。
+    """
+    out = df.copy()
+    if len(out) == 0:
+        out["posting_style"] = []
+        return out
+
+    styles = []
+    for _, row in out.iterrows():
+        text = str(row.get("text", "")).strip()
+        length = len(text)
+        replies = int(row.get("reply_count", 0) or 0)
+        polarity = str(row.get("polarity", "neutral"))
+        has_timestamp = bool(re.search(r"\b\d{1,2}:\d{2}\b", text))
+        has_excitement = bool(re.search(r"[!！✨❤👏😭🔥ww草]+", text))
+
+        if has_timestamp:
+            styles.append("⏱️ タイムスタンプ共有型（見どころ案内）")
+        elif replies >= 2 or "?" in text or "？" in text:
+            styles.append("💬 議論・質問型（会話・意見交換）")
+        elif length >= 60:
+            styles.append("📝 長文考察・感想型（詳細な文脈記述）")
+        elif polarity == "negative":
+            styles.append("⚠️ 批判・改善要望型（ネガティブ文脈）")
+        elif has_excitement or polarity == "positive":
+            styles.append("🔥 熱狂・共感リアクション型（短文称賛）")
+        else:
+            styles.append("💬 一般短文・その他型")
+
+    out["posting_style"] = styles
+    return out

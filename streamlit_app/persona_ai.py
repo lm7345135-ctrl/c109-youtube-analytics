@@ -7,6 +7,14 @@ from langdetect import DetectorFactory, LangDetectException, detect
 
 DetectorFactory.seed = 42
 
+MODEL_CHOICES = [
+    "自動フォールバック (Gemini → Groq → HF → ローカルRAG)",
+    "Gemini API (Google 無料枠)",
+    "Groq API (Llama-3 高速無料枠)",
+    "Hugging Face Inference API (無料枠)",
+    "ローカル決定論 RAG (API制限・課金ゼロ)",
+]
+
 MULTILINGUAL_PRESETS = {
     "英語（演出称賛スラング）": "The choreography and lighting sync honestly gave me chills, next level stage production!",
     "韓国語（ライブ・推し熱狂）": "이번 라이브 연출 진짜 미쳤다... 소름 돋아서 눈물 나옴 ㅠㅠ 레전드 무대!",
@@ -36,7 +44,6 @@ def detect_language_code(text: str) -> str:
     except LangDetectException:
         code = "en" if re.search(r"[A-Za-z]{3,}", s) else "unknown"
     if code.startswith("zh"):
-        # 繁体字特有の文字が含まれる場合は zh-tw を優先
         if re.search(r"[這跟設計真看起雞超級動體圖為]", s):
             return "zh-tw"
         return code
@@ -44,7 +51,6 @@ def detect_language_code(text: str) -> str:
 
 
 def _retrieve_context(df: pd.DataFrame, cluster_id: int, question: str, top_k: int = 4) -> pd.DataFrame:
-    """指定クラスター内から質問語句・いいね数に基づき根拠コメントを抽出"""
     sub = df[df["cluster"] == cluster_id].copy()
     if len(sub) == 0:
         return sub
@@ -61,30 +67,91 @@ def _retrieve_context(df: pd.DataFrame, cluster_id: int, question: str, top_k: i
     return sub.sort_values("rel_score", ascending=False).head(top_k)
 
 
-def _call_gemini_if_available(prompt: str) -> str | None:
-    api_key = os.getenv("GEMINI_API_KEY")
+def _call_gemini(prompt: str) -> str | None:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         return None
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.0-flash:generateContent?key={api_key}"
-    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={api_key}"
     try:
-        resp = requests.post(
-            url,
-            json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=20,
-        )
+        resp = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=20)
         if resp.status_code == 200:
-            data = resp.json()
-            return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
     except Exception:
         return None
     return None
 
 
-def answer_as_persona(df: pd.DataFrame, cluster_id: int, question: str) -> dict:
-    """クラスター特化ファンペルソナAIによる仮想ユーザーインタビュー応答（引用付き）"""
+def _call_groq(prompt: str) -> str | None:
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        return None
+    try:
+        resp = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": "llama-3.1-8b-instant",
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+            },
+            timeout=20,
+        )
+        if resp.status_code == 200:
+            return resp.json()["choices"][0]["message"]["content"].strip()
+    except Exception:
+        return None
+    return None
+
+
+def _call_huggingface(prompt: str) -> str | None:
+    api_key = os.getenv("HF_API_TOKEN", "").strip()
+    if not api_key:
+        return None
+    try:
+        resp = requests.post(
+            "https://api-inference.huggingface.co/models/Qwen/Qwen2.5-7B-Instruct",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"inputs": prompt, "parameters": {"max_new_tokens": 220, "return_full_text": False}},
+            timeout=20,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, list) and data and "generated_text" in data[0]:
+                return str(data[0]["generated_text"]).strip()
+    except Exception:
+        return None
+    return None
+
+
+def _call_selected_llm(prompt: str, model_choice: str) -> tuple[str | None, str]:
+    """選択されたモデルを呼び出し、API未設定・上限到達時は自動で次候補へフォールバック"""
+    if "ローカル決定論" in model_choice:
+        return None, "rag_deterministic (API制限ゼロ)"
+
+    chain: list[tuple[str, callable]] = []
+    if "自動フォールバック" in model_choice:
+        chain = [("gemini_api", _call_gemini), ("groq_llama3", _call_groq), ("hf_inference", _call_huggingface)]
+    elif "Gemini" in model_choice:
+        chain = [("gemini_api", _call_gemini)]
+    elif "Groq" in model_choice:
+        chain = [("groq_llama3", _call_groq)]
+    elif "Hugging Face" in model_choice:
+        chain = [("hf_inference", _call_huggingface)]
+
+    for mode_name, fn in chain:
+        res = fn(prompt)
+        if res:
+            return res, mode_name
+    return None, "rag_deterministic (API未設定/上限回避フォールバック)"
+
+
+def answer_as_persona(
+    df: pd.DataFrame,
+    cluster_id: int,
+    question: str,
+    model_choice: str = MODEL_CHOICES[0],
+) -> dict:
+    """クラスター特化ファンペルソナAI（マルチモデル切替＋引用強制）"""
     ctx = _retrieve_context(df, cluster_id, question, top_k=4)
     if len(ctx) == 0:
         return {"answer": "該当クラスターに根拠コメントが見つかりませんでした。", "citations": [], "mode": "fallback"}
@@ -97,17 +164,17 @@ def answer_as_persona(df: pd.DataFrame, cluster_id: int, question: str) -> dict:
     citations = [f"[{row['comment_id']}]" for _, row in ctx.iterrows()]
 
     prompt = (
-        f"あなたは「{label}」に属する熱心なファン代表ペルソナです。\n"
+        f"あなたは「{label}」に属するファン代表ペルソナです。\n"
         f"以下の実コメントのみを根拠にして、企画者からの質問に自然な日本語で簡潔に答えてください。\n"
         f"必ず文中に根拠コメントID（例: {citations[0]}）を1つ以上明記してください。\n\n"
         f"【根拠コメント】\n" + "\n".join(refs_lines) + f"\n\n【企画者からの質問】\n{question}"
     )
 
-    llm_text = _call_gemini_if_available(prompt)
+    llm_text, used_mode = _call_selected_llm(prompt, model_choice)
     if llm_text:
         if not any(cid in llm_text for cid in citations):
             llm_text = f"{llm_text}（根拠: {citations[0]}）"
-        return {"answer": llm_text, "citations": citations, "mode": "gemini_api"}
+        return {"answer": llm_text, "citations": citations, "mode": used_mode}
 
     top_row = ctx.iloc[0]
     second_hint = f"また、{citations[1]} のように熱量の高い反応も目立っています。" if len(ctx) >= 2 else ""
@@ -117,7 +184,7 @@ def answer_as_persona(df: pd.DataFrame, cluster_id: int, question: str) -> dict:
         f"演出の細部や熱量への共感が非常に強いのが特徴です。{second_hint}"
         f"企画ではこの体験価値をさらに深掘りすると刺さりやすいと考えます。"
     )
-    return {"answer": fallback_answer, "citations": citations, "mode": "rag_deterministic"}
+    return {"answer": fallback_answer, "citations": citations, "mode": used_mode}
 
 
 def analyze_multilingual_comment(text: str) -> dict:
@@ -130,16 +197,10 @@ def analyze_multilingual_comment(text: str) -> dict:
         f"以下の{lang_label}コメントに含まれるスラング・ミーム・文化的背景を、"
         f"日本のコンテンツ企画者向けに2文以内で簡潔に解説してください。\n\nコメント: {text}"
     )
-    llm_note = _call_gemini_if_available(prompt)
+    llm_note = _call_gemini(prompt)
     if llm_note:
-        return {
-            "lang_code": lang_code,
-            "lang_label": lang_label,
-            "cultural_note": llm_note,
-            "mode": "gemini_api",
-        }
+        return {"lang_code": lang_code, "lang_label": lang_label, "cultural_note": llm_note, "mode": "gemini_api"}
 
-    # 多言語ミーム・スラング辞書による決定論的解説
     hints = []
     if "chills" in low or "goosebumps" in low:
         hints.append("'gave me chills' は日本の「鳥肌が立った・神演出」に相当する最上級の称賛スラング。")
@@ -167,7 +228,6 @@ def analyze_multilingual_comment(text: str) -> dict:
 
 
 def explain_multilingual_context(df: pd.DataFrame) -> list[dict]:
-    """データセット内の海外コメントを抽出し、langdetect ベースで文化文脈解説を生成"""
     if len(df) == 0:
         return []
     if "language" in df.columns:

@@ -15,9 +15,15 @@ from data_sources import (
     fetch_youtube_comments_with_replies,
     parse_x_dom_upload,
 )
-from nlp_analysis import enrich_sentiment_columns, parse_top_replies, recluster_with_constraints
+from nlp_analysis import (
+    classify_posting_styles,
+    enrich_sentiment_columns,
+    parse_top_replies,
+    recluster_with_constraints,
+)
 from optimizers import recommend_islands_bayesian, solve_portfolio_ga, solve_portfolio_pulp
 from persona_ai import (
+    MODEL_CHOICES,
     MULTILINGUAL_PRESETS,
     analyze_multilingual_comment,
     answer_as_persona,
@@ -403,40 +409,63 @@ def render_island_tab(df: pd.DataFrame, source_note: str, is_real: bool) -> pd.D
 
 
 def render_kpi_journey_tab(df: pd.DataFrame) -> None:
-    st.subheader("KPI (重要業績評価指標) ツリー分解：エンゲージメント総量モデル")
-    total_likes = int(df["like_count"].sum()) if len(df) else 0
-    est_impressions = max(10000, len(df) * 150 + total_likes * 5)
-    comment_rate = len(df) / est_impressions
-    positive_rate = float((df["polarity"] == "positive").mean()) if "polarity" in df.columns and len(df) else 0.0
-    negative_rate = float((df["polarity"] == "negative").mean()) if "polarity" in df.columns and len(df) else 0.0
-    reply_chain_rate = float((df["reply_count"] >= 2).mean()) if len(df) else 0.0
+    st.subheader("投稿スタイル多面定量分析 ＆ コメント反応フロー（単発データ誠実分析）")
+    st.caption("単発コメントから直接観測できる特徴（文字数・感嘆符・時刻表現・返信数・文脈極性）のみで定量分類し、過度な属性推測を排除しています。")
 
-    k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("推定インプレッション (視聴回数)", f"{est_impressions:,}")
-    k2.metric("コメント率 (対推定)", f"{comment_rate * 100:.2f}%")
-    k3.metric("ポジティブ共感率 (文脈精査)", f"{positive_rate * 100:.1f}%")
-    k4.metric("ネガティブ共感率 (文脈精査)", f"{negative_rate * 100:.1f}%")
-    k5.metric("返信連鎖率 (2件以上)", f"{reply_chain_rate * 100:.1f}%")
+    styled_df = classify_posting_styles(df)
+    pos_count = int((styled_df["polarity"] == "positive").sum()) if "polarity" in styled_df.columns else 0
+    neg_count = int((styled_df["polarity"] == "negative").sum()) if "polarity" in styled_df.columns else 0
+    avg_len = float(styled_df["text"].astype(str).str.len().mean()) if len(styled_df) else 0.0
+    reply_active = int((styled_df["reply_count"] >= 1).sum()) if len(styled_df) else 0
 
-    active_repliers = int((df["reply_count"] >= 1).sum())
-    core_fans = int(((df["like_count"] >= df["like_count"].median()) & (df["sentiment"] >= 0.7)).sum()) if len(df) else 0
-    churn_risk = int((df["polarity"] == "negative").sum()) if "polarity" in df.columns else 0
-    new_fans = max(0, len(df) - core_fans - churn_risk)
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("分析対象コメント総数", f"{len(styled_df):,} 件")
+    k2.metric("平均文字数 (文量傾向)", f"{avg_len:.1f} 文字")
+    k3.metric("ポジティブ / ネガティブ件数", f"👍 {pos_count} / ⚠️ {neg_count}")
+    k4.metric("返信発生コメント数", f"{reply_active} 件")
 
     left, right = st.columns(2)
     with left:
-        seg_counts = pd.DataFrame(
-            {"セグメント (層分類)": ["コアファン (高共感・高反応)", "新規・一般ファン", "離脱予備軍 (ネガティブ寄)"], "人数": [core_fans, new_fans, churn_risk]}
+        style_counts = styled_df["posting_style"].value_counts().reset_index()
+        style_counts.columns = ["投稿スタイル", "件数"]
+        fig_style = px.pie(
+            style_counts,
+            names="投稿スタイル",
+            values="件数",
+            hole=0.42,
+            title="コメント投稿スタイル多面定量分類（文字数・記号・文脈・返信）",
         )
-        fig_seg = px.pie(seg_counts, names="セグメント (層分類)", values="人数", hole=0.45, title="ファン層セグメント (構成比)")
-        st.plotly_chart(fig_seg, use_container_width=True)
+        st.plotly_chart(fig_style, use_container_width=True)
 
     with right:
-        stages = ["1. 推定視聴 (Impression)", "2. コメント投稿 (実測)", "3. 返信交流あり (実測)", "4. コアファン定着 (実測)", "5. 離脱予備軍 (要フォロー)"]
-        values = [est_impressions, len(df), active_repliers, core_fans, churn_risk]
+        has_polarity = int((styled_df["polarity"] != "neutral").sum()) if "polarity" in styled_df.columns else 0
+        high_eng = int((styled_df["like_count"] >= styled_df["like_count"].median()).sum()) if len(styled_df) else 0
+        stages = [
+            "1. 全収集コメント（投稿総数）",
+            "2. 明確な感情表現あり（ポジ/ネガ検出）",
+            "3. 高共感・注目反応（いいね中央値以上）",
+            "4. 返信による議論・会話発生（返信1件+）",
+        ]
+        values = [len(styled_df), has_polarity, high_eng, reply_active]
         fig_funnel = go.Figure(go.Funnel(y=stages, x=values, textinfo="value+percent initial"))
-        fig_funnel.update_layout(title="カスタマージャーニー・ファネル (行動段階) 可視化")
+        fig_funnel.update_layout(title="コメント反応段階フロー（投稿 → 感情表出 → 共感拡散 → 議論）")
         st.plotly_chart(fig_funnel, use_container_width=True)
+
+    if "cluster_label" in styled_df.columns and "polarity" in styled_df.columns and len(styled_df) > 0:
+        cross = styled_df.groupby(["cluster_label", "polarity"]).size().reset_index(name="件数")
+        pol_map = {"positive": "ポジティブ共感", "neutral": "中立・事実記述", "negative": "ネガティブ共感"}
+        cross["文脈極性"] = cross["polarity"].map(pol_map)
+        fig_bar = px.bar(
+            cross,
+            x="cluster_label",
+            y="件数",
+            color="文脈極性",
+            barmode="stack",
+            title="話題（島）別の文脈ポジネガ構成比",
+            color_discrete_map={"ポジティブ共感": "#2ca02c", "中立・事実記述": "#7f7f7f", "ネガティブ共感": "#d62728"},
+        )
+        fig_bar.update_layout(xaxis_title="クラスター (話題の島)", yaxis_title="コメント件数", height=340)
+        st.plotly_chart(fig_bar, use_container_width=True)
 
 
 def render_opt_persona_tab(df: pd.DataFrame) -> None:
@@ -445,45 +474,65 @@ def render_opt_persona_tab(df: pd.DataFrame) -> None:
     if "persona_chat" not in st.session_state:
         st.session_state["persona_chat"] = []
 
-    st.subheader("1. 数理最適化 (PuLP / 厳密解) vs 遺伝的アルゴリズム (GA / 近似解) 代表コメント抽出")
+    st.subheader("1. 企画用・厳選代表コメント自動抽出（数理最適化 PuLP / 遺伝的アルゴリズム GA）")
+    st.caption("限られた文字数（トークン予算）と表示枠の中で、「熱量（いいね・返信）」と「話題の網羅性（複数島カバー）」を最大化する代表コメントを自動選出します。")
+
     c1, c2, c3 = st.columns(3)
     with c1:
-        max_items = st.slider("表示枠上限（件数）", 3, 15, 6)
+        max_items = st.slider("選出する代表コメント上限（件数）", 3, 15, 6)
     with c2:
-        max_tokens = st.slider("LLM (生成AI) トークン予算上限", 120, 800, 320, step=20)
+        max_tokens = st.slider("AI入力・紙面の文字数予算上限 (Tokens)", 120, 800, 320, step=20)
     with c3:
-        div_bonus = st.slider("トピック多様性ボーナス (複数島カバー加点)", 0.0, 10.0, 4.0, step=0.5)
+        div_bonus = st.slider("話題の多様性重視度 (複数島カバー加点)", 0.0, 10.0, 4.0, step=0.5)
 
     pulp_res = solve_portfolio_pulp(df, max_items=max_items, max_tokens=max_tokens, diversity_bonus=div_bonus)
     ga_res = solve_portfolio_ga(df, max_items=max_items, max_tokens=max_tokens, diversity_bonus=div_bonus)
 
-    comp = pd.DataFrame(
-        [
-            {
-                "手法 (Solver)": "PuLP (整数線形計画法・厳密解)",
-                "目的関数スコア (総合価値点)": pulp_res["objective"],
-                "消費トークン (文字コスト)": f"{pulp_res['total_tokens']} / {max_tokens}",
-                "カバー島数": pulp_res["clusters_covered"],
-                "計算時間 (ms / ミリ秒)": pulp_res["elapsed_ms"],
-            },
-            {
-                "手法 (Solver)": "Genetic Algorithm (遺伝的アルゴリズム・近似解)",
-                "目的関数スコア (総合価値点)": ga_res["objective"],
-                "消費トークン (文字コスト)": f"{ga_res['total_tokens']} / {max_tokens}",
-                "カバー島数": ga_res["clusters_covered"],
-                "計算時間 (ms / ミリ秒)": ga_res["elapsed_ms"],
-            },
-        ]
-    )
-    st.dataframe(comp, use_container_width=True, hide_index=True)
+    st.markdown("**📌 選出された代表コメント一覧（PuLP 厳密最適解）**")
+    cols = [c for c in ["comment_id", "cluster_label", "like_count", "token_cost", "text"] if c in pulp_res["selected"].columns]
+    sel_rename = {
+        "comment_id": "コメントID",
+        "cluster_label": "話題の島",
+        "like_count": "いいね数",
+        "token_cost": "文字コスト",
+        "text": "代表コメント本文",
+    }
+    st.dataframe(pulp_res["selected"][cols].rename(columns=sel_rename), use_container_width=True, hide_index=True)
 
-    with st.expander("抽出された最適ポートフォリオ（PuLP 厳密解）を見る", expanded=True):
-        cols = [c for c in ["comment_id", "cluster_label", "like_count", "token_cost", "text"] if c in pulp_res["selected"].columns]
-        st.dataframe(pulp_res["selected"][cols], use_container_width=True, hide_index=True)
+    with st.expander("⚙️ 計算アルゴリズムの性能検証（PuLP 厳密解 vs 遺伝的アルゴリズム GA 近似解）", expanded=False):
+        comp = pd.DataFrame(
+            [
+                {
+                    "手法 (Solver)": "PuLP (整数線形計画法・100%最適解)",
+                    "総合価値スコア (目的関数)": pulp_res["objective"],
+                    "消費文字コスト / 上限": f"{pulp_res['total_tokens']} / {max_tokens}",
+                    "カバー島数": pulp_res["clusters_covered"],
+                    "計算時間 (ミリ秒)": pulp_res["elapsed_ms"],
+                },
+                {
+                    "手法 (Solver)": "GA (遺伝的アルゴリズム・大規模向け近似解)",
+                    "総合価値スコア (目的関数)": ga_res["objective"],
+                    "消費文字コスト / 上限": f"{ga_res['total_tokens']} / {max_tokens}",
+                    "カバー島数": ga_res["clusters_covered"],
+                    "計算時間 (ミリ秒)": ga_res["elapsed_ms"],
+                },
+            ]
+        )
+        st.dataframe(comp, use_container_width=True, hide_index=True)
 
     st.divider()
-    st.subheader("2. ベイズ最適化 (UCB 獲得関数) による注目「島」レコメンド (推薦) ＆ クリック学習")
-    kappa = st.slider("探索重視度 κ（高いほど未確認の穴場トピックを優先）", 0.2, 3.0, 1.2, step=0.2)
+    st.subheader("2. 次に深掘りすべき注目「島」の自動推薦（ベイズ最適化 UCB ＆ クリック学習）")
+    st.caption(
+        "「すでに人気の定番トピック（活用）」と「あなたがまだ確認していない穴場トピック（探索）」のバランスを調整し、"
+        "「👍 有用として学習」を押すほどあなたの好みに合わせて順位が賢くなります。"
+    )
+    kappa = st.slider(
+        "定番の人気トピック重視 (0.2) ⇔ 未確認の穴場トピック重視 (3.0)［探索係数 κ］",
+        0.2,
+        3.0,
+        1.2,
+        step=0.2,
+    )
     rec_df = recommend_islands_bayesian(df, kappa=kappa, island_feedback=st.session_state["island_feedback"])
     st.dataframe(rec_df, use_container_width=True, hide_index=True)
 
@@ -493,7 +542,7 @@ def render_opt_persona_tab(df: pd.DataFrame) -> None:
         for c in sorted(df["cluster"].unique())
     }
     with fb_col1:
-        fb_label = st.selectbox("深掘りして有用だった「島」を選択（UCB 報酬フィードバック）", list(cluster_opts.keys()), key="fb_island_select")
+        fb_label = st.selectbox("深掘りして役に立った「島」を選択（クリック報酬学習）", list(cluster_opts.keys()), key="fb_island_select")
     with fb_col2:
         st.write("")
         if st.button("👍 有用として学習", key="btn_island_feedback", use_container_width=True):
@@ -510,7 +559,11 @@ def render_opt_persona_tab(df: pd.DataFrame) -> None:
     left, right = st.columns([3, 2])
     with left:
         st.subheader("3. チャット型ファンペルソナ AI (仮想ユーザーインタビュー)")
-        chosen_label = st.selectbox("インタビュー対象のクラスター（島）", list(cluster_opts.keys()), key="persona_island_select")
+        p_col1, p_col2 = st.columns(2)
+        with p_col1:
+            chosen_label = st.selectbox("インタビュー対象のクラスター（島）", list(cluster_opts.keys()), key="persona_island_select")
+        with p_col2:
+            model_choice = st.selectbox("使用AIモデル（API制限回避・切替）", MODEL_CHOICES, key="persona_model_select")
         chosen_cid = cluster_opts[chosen_label]
 
         for msg in st.session_state["persona_chat"][-6:]:
@@ -521,12 +574,12 @@ def render_opt_persona_tab(df: pd.DataFrame) -> None:
             q = st.text_input("ペルソナ (仮想ファン代表) への質問", value="この動画やイベントで一番心が動いたポイントと、次回に期待する企画は？")
             submitted = st.form_submit_button("インタビューを送信", type="primary")
         if submitted and q.strip():
-            res = answer_as_persona(df, chosen_cid, q)
+            res = answer_as_persona(df, chosen_cid, q, model_choice=model_choice)
             st.session_state["persona_chat"].append({"role": "user", "content": f"【対象: {chosen_label}】{q}"})
             st.session_state["persona_chat"].append(
                 {
                     "role": "assistant",
-                    "content": f"{res['answer']}\n\n*応答モード: `{res['mode']}` / 引用根拠 (Citation): {', '.join(res['citations'])}*",
+                    "content": f"{res['answer']}\n\n*使用モデル: `{res['mode']}` / 引用根拠 (Citation): {', '.join(res['citations'])}*",
                 }
             )
             st.rerun()
