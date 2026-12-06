@@ -14,6 +14,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen import canvas
 from scipy.stats import binomtest, chisquare
+from ct_logger import log_ab_vote
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -297,7 +298,15 @@ def render_ab_report_tab(df: pd.DataFrame) -> None:
         loser = arm_right if vote_left else arm_left
         st.session_state["ab_logs"].append({"winner": winner, "loser": loser, "topic": pair["topic"]})
         sync_msg = _send_ucb_feedback(winner, service_url, id_token)
-        st.success(f"投票を記録しました！ 選択モデル: **`{winner}`**（対抗: `{loser}`）｜{sync_msg}")
+        ct_res = log_ab_vote(
+            winner=winner,
+            loser=loser,
+            topic=pair["topic"],
+            chosen_text=pair[winner],
+            rejected_text=pair[loser],
+        )
+        bq_status = ct_res["bigquery"]["status"]
+        st.success(f"投票を記録しました！ 選択モデル: **`{winner}`**（対抗: `{loser}`）｜{sync_msg}｜CT保存: `{bq_status}`")
         st.session_state["ab_pair_idx"] += 1
         st.session_state["ab_order_swapped"] = random.choice([True, False])
 
