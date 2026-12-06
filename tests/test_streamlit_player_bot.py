@@ -79,7 +79,7 @@ def test_multilingual_langdetect_and_cultural_context():
 
 
 def test_qa_player_bot_full_journey():
-    """Streamlit AppTest による QA 自動巡回プレイヤーボット"""
+    """Streamlit AppTest による QA 自動巡回プレイヤーボット（記憶学習・UCB・A/B投票）"""
     pytest.importorskip("streamlit")
     pytest.importorskip("plotly")
     pytest.importorskip("scipy")
@@ -92,16 +92,21 @@ def test_qa_player_bot_full_journey():
     at.run()
     assert not at.exception, f"初期起動で例外発生: {at.exception}"
 
-    if len(at.slider) > 0:
-        at.slider[0].set_value(10).run()
-        assert not at.exception
+    # 選出バランス記憶学習ボタンのテスト
+    pref_btns = [b for b in at.button if b.key == "btn_save_portfolio_pref"]
+    assert len(pref_btns) == 1
+    pref_btns[0].click().run()
+    assert not at.exception
+    assert at.session_state["portfolio_pref"]["saved_count"] == 1
 
+    # UCB クリック学習ボタンのテスト
     fb_btns = [b for b in at.button if b.key == "btn_island_feedback"]
     assert len(fb_btns) == 1
     fb_btns[0].click().run()
     assert not at.exception
     assert sum(v["clicks"] for v in at.session_state["island_feedback"].values()) == 1
 
+    # A/B テスト投票のテスト
     initial_votes = len(at.session_state["ab_logs"])
     vote_btns = [b for b in at.button if b.key == "vote_left"]
     assert len(vote_btns) == 1
@@ -180,3 +185,51 @@ def test_x_dom_json_upload_and_top3_replies():
     top3 = parse_top_replies(df_x.iloc[0]["top_replies"], max_n=3)
     assert len(top3) == 3
     assert [r["like_count"] for r in top3] == [50, 30, 15]
+
+
+def test_posting_style_multifaceted_classification():
+    """投稿スタイル多面定量分類がタイムスタンプ・長文・議論・批判を正しく分類すること"""
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+    import pandas as pd
+    from nlp_analysis import classify_posting_styles, enrich_sentiment_columns
+
+    df = pd.DataFrame(
+        {
+            "text": [
+                "1:23:45 ここ鳥肌立った",
+                "次回イベントの開催日程っていつ発表されますか？",
+                "今回の演出は照明とカメラワークの連動が緻密で、特にサビ前の静寂から一気に光が広がる構成が過去最高に完成度が高いと感じました。",
+                "課金圧がきつくて改悪で最悪だった",
+            ],
+            "like_count": [50, 10, 80, 5],
+            "reply_count": [0, 3, 0, 0],
+        }
+    )
+    out = classify_posting_styles(enrich_sentiment_columns(df))
+    styles = out["posting_style"].tolist()
+    assert "タイムスタンプ" in styles[0]
+    assert "議論" in styles[1]
+    assert "長文" in styles[2]
+    assert "批判" in styles[3]
+
+
+def test_three_slot_keyword_filter_and_or():
+    """キーワード3枠の AND / OR 検索が正しく絞り込めること"""
+    pytest.importorskip("streamlit")
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+    import pandas as pd
+    import app
+
+    df = pd.DataFrame(
+        {
+            "text": ["ライブ演出が神", "ライブの声優が最高", "ガチャ天井きつい"],
+            "like_count": [100, 50, 20],
+            "reply_count": [1, 0, 2],
+        }
+    )
+    res_and = app.filter_comments_three_slots(df, 0, 0, ["ライブ", "演出", ""], "AND")
+    res_or = app.filter_comments_three_slots(df, 0, 0, ["演出", "ガチャ", ""], "OR")
+    assert len(res_and) == 1
+    assert len(res_or) == 2

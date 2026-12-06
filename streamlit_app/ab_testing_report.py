@@ -29,6 +29,13 @@ FALLBACK_BLIND_PAIRS = [
     }
 ]
 
+REPORT_SECTION_OPTIONS = [
+    "コメントの島（全体サマリー・上位コメント）",
+    "クラスター別・投稿スタイル比較",
+    "厳選代表コメント（PuLP 最適解）",
+    "A/B テスト統計評価",
+]
+
 
 def build_dynamic_blind_pairs(df: pd.DataFrame) -> list[dict[str, str]]:
     """現在読み込んでいる実データの各「島（クラスター）」から比較用要約ペアを動的生成"""
@@ -62,7 +69,6 @@ def build_dynamic_blind_pairs(df: pd.DataFrame) -> list[dict[str, str]]:
 
 def _init_ab_state() -> None:
     if "ab_logs" not in st.session_state:
-        # 初期ダミーを廃止し、誠実な 0 件スタート
         st.session_state["ab_logs"] = []
     if "ab_pair_idx" not in st.session_state:
         st.session_state["ab_pair_idx"] = 0
@@ -123,39 +129,65 @@ def _send_ucb_feedback(winner_arm: str, service_url: str, id_token: str) -> str:
         return f"ローカル記録済み（Cloud Run 接続スキップ: {e}）"
 
 
-def generate_markdown_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> str:
+def generate_markdown_report(
+    df: pd.DataFrame,
+    ab_stats: dict[str, Any],
+    include_sections: list[str] | None = None,
+    selected_portfolio: pd.DataFrame | None = None,
+) -> str:
+    """選択されたセクションに応じて分析レポート（Markdown）を自動生成"""
+    sections = include_sections if include_sections is not None else REPORT_SECTION_OPTIONS
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     pos_rate = float((df["polarity"] == "positive").mean() * 100) if "polarity" in df.columns and len(df) else 0.0
     neg_rate = float((df["polarity"] == "negative").mean() * 100) if "polarity" in df.columns and len(df) else 0.0
-    top_comments = df.sort_values("like_count", ascending=False).head(5)
 
-    lines = [
-        f"# C109 YouTube / X Analytics レポート ({now})",
-        "",
-        "## 1. エグゼクティブ・サマリー",
-        f"- 対象コメント総数: **{len(df):,} 件**",
-        f"- 抽出クラスター（島）数: **{df['cluster'].nunique() if len(df) else 0}**",
-        f"- ポジティブ共感率（文脈精査）: **{pos_rate:.1f}%**",
-        f"- ネガティブ共感率（文脈精査）: **{neg_rate:.1f}%**",
-        "",
-        "## 2. 上位エンゲージメントコメント（Top 5）",
-    ]
-    for _, row in top_comments.iterrows():
-        label = row.get("cluster_label", f"島{row.get('cluster', 0)}")
-        lines.append(f"- [{label}] (👍 {int(row['like_count'])}) {row['text']}")
+    lines = [f"# C109 YouTube / X Analytics レポート ({now})", ""]
 
-    lines.extend(
-        [
-            "",
-            "## 3. ブラインド A/B テスト ＆ 継続的学習（CT）評価",
-            f"- 総投票数: **{ab_stats['total_votes']} 件**",
-            f"- QLoRA 独自モデル勝率: **{ab_stats['qlora_rate']}%** ({ab_stats['qlora_wins']}勝)",
-            f"- Gemini API 勝率: **{ab_stats['gemini_rate']}%** ({ab_stats['gemini_wins']}勝)",
-            f"- 1標本カイ二乗適合度検定 p 値: **{ab_stats['chi2_p_value']}**",
-            f"- 厳密二項検定 p 値: **{ab_stats['binom_p_value']}**",
-            f"- ベイズ事後確率 P(Gemini > QLoRA): **{ab_stats['prob_gemini_better']}%**",
-        ]
-    )
+    if REPORT_SECTION_OPTIONS[0] in sections:
+        top_comments = df.sort_values("like_count", ascending=False).head(5)
+        lines.extend(
+            [
+                "## 1. コメントの島（全体サマリー・上位コメント）",
+                f"- 対象コメント総数: **{len(df):,} 件**",
+                f"- 抽出クラスター（島）数: **{df['cluster'].nunique() if len(df) else 0}**",
+                f"- ポジティブ共感率（文脈精査）: **{pos_rate:.1f}%**",
+                f"- ネガティブ共感率（文脈精査）: **{neg_rate:.1f}%**",
+                "",
+                "### 上位エンゲージメントコメント（Top 5）",
+            ]
+        )
+        for _, row in top_comments.iterrows():
+            label = row.get("cluster_label", f"島{row.get('cluster', 0)}")
+            lines.append(f"- [{label}] (👍 {int(row['like_count'])}) {row['text']}")
+        lines.append("")
+
+    if REPORT_SECTION_OPTIONS[1] in sections and "cluster_label" in df.columns and len(df) > 0:
+        lines.append("## 2. クラスター別・投稿傾向比較")
+        for label, grp in df.groupby("cluster_label"):
+            p_cnt = int((grp["polarity"] == "positive").sum()) if "polarity" in grp.columns else 0
+            n_cnt = int((grp["polarity"] == "negative").sum()) if "polarity" in grp.columns else 0
+            avg_l = float(grp["text"].astype(str).str.len().mean())
+            lines.append(f"- **{label}** ({len(grp)}件): 平均{avg_l:.0f}文字 / 👍ポジ {p_cnt}件 / ⚠️ネガ {n_cnt}件")
+        lines.append("")
+
+    if REPORT_SECTION_OPTIONS[2] in sections and selected_portfolio is not None and len(selected_portfolio) > 0:
+        lines.append("## 3. 企画用・厳選代表コメント（PuLP 最適解）")
+        for _, row in selected_portfolio.iterrows():
+            lines.append(f"- [{row.get('cluster_label', '')}] (👍 {int(row.get('like_count', 0))}) {row.get('text', '')}")
+        lines.append("")
+
+    if REPORT_SECTION_OPTIONS[3] in sections:
+        lines.extend(
+            [
+                "## 4. ブラインド A/B テスト ＆ 継続的学習（CT）評価",
+                f"- 総投票数: **{ab_stats['total_votes']} 件**",
+                f"- QLoRA 独自モデル勝率: **{ab_stats['qlora_rate']}%** ({ab_stats['qlora_wins']}勝)",
+                f"- Gemini API 勝率: **{ab_stats['gemini_rate']}%** ({ab_stats['gemini_wins']}勝)",
+                f"- 1標本カイ二乗適合度検定 p 値: **{ab_stats['chi2_p_value']}** / 厳密二項検定 p 値: **{ab_stats['binom_p_value']}**",
+                f"- ベイズ事後確率 P(Gemini > QLoRA): **{ab_stats['prob_gemini_better']}%**",
+            ]
+        )
+
     return "\n".join(lines)
 
 
@@ -258,15 +290,72 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
 
 def answer_guide_bot(query: str) -> str:
     q = query.lower()
-    if "島" in q or "umap" in q or "散布図" in q:
-        return "「コメントの島」タブでは、事前条件（いいね・返信・クラスター数・文脈類似度）を調整して話題ごとの島を動的生成し、ポジティブ／ネガティブ共感や返信上位3件を確認できます。"
-    if "pulp" in q or "遺伝" in q or "最適" in q:
-        return "「最適化 ＆ ペルソナAI」タブでは、文字数予算内で最も価値の高い代表コメント群を自動抽出し、PuLP（厳密解）とGA（近似解）の計算性能も比較できます。"
+    if "島" in q or "umap" in q or "クラスター" in q or "散布図" in q:
+        return "メイン画面では、キーワード3枠（AND/OR）やいいね数・島数・類似度を設定し「🔄 この分析条件で再クラスタリング」を押すと地図が更新されます。直下で島別の投稿スタイルも比較できます。"
+    if "pulp" in q or "遺伝" in q or "最適" in q or "代表" in q or "記憶" in q:
+        return "「企画用ベストコメント抽出」タブでは、予算内で最も価値の高いコメント群を自動選出します。「👍 この選出バランスを好みに記憶」を押すと、あなたの好み設定を次回以降も呼び出せます。"
     if "a/b" in q or "ab" in q or "ベイズ" in q or "ucb" in q:
-        return "「A/Bテスト ＆ レポート」タブでは、実データの各島の要約文を2つのAI（QLoRA vs Gemini）でブラインド比較し、人間の選好ログを次期再学習（CT）に蓄積します。"
-    if "レポート" in q or "pdf" in q or "png" in q or "出力" in q:
-        return "「A/Bテスト ＆ レポート」タブから、Markdown・日本語 PDF・高解像度 PNG（300 DPI）の 3 形式でワンクリック出力できます（APIトークン消費ゼロ）。"
-    return "知りたい機能名（例: `UMAP` / `PuLP` / `A/Bテスト` / `PDF`）を入力してください。この案内ボットはローカル判定のため API トークン消費ゼロです。"
+        return "「AI要約ブラインド A/Bテスト」タブでは、実データの各島の要約文を2つのAI（QLoRA vs Gemini）で名前を隠して採点し、次期再学習（CT）の教師データとして蓄積できます。"
+    if "レポート" in q or "pdf" in q or "png" in q or "保存" in q or "出力" in q:
+        return "左サイドバーの「📥 分析結果の出力・保存」から、出力したい項目を選んで Markdown・日本語 PDF・高解像度 PNG（300 DPI）をどの画面からでも保存できます。"
+    return "知りたい機能名（例: `島` / `代表コメント` / `A/Bテスト` / `PDF`）を入力してください。この案内ボットはローカル判定のため API トークン消費ゼロです。"
+
+
+def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
+    """全画面共通のサイドバー下部へ「レポート出力」と「操作ガイド Q&A ボット」を常設"""
+    _init_ab_state()
+    stats = compute_ab_statistics(st.session_state["ab_logs"])
+
+    st.sidebar.divider()
+    with st.sidebar.expander("📥 分析結果の出力・保存 (MD / PDF / PNG)", expanded=False):
+        selected_sections = st.multiselect(
+            "Markdown に含める項目",
+            REPORT_SECTION_OPTIONS,
+            default=REPORT_SECTION_OPTIONS,
+            key="sidebar_export_sections",
+        )
+        portfolio_df = st.session_state.get("latest_pulp_selected")
+        report_md = generate_markdown_report(
+            df,
+            stats,
+            include_sections=selected_sections,
+            selected_portfolio=portfolio_df,
+        )
+        pdf_bytes = generate_pdf_report(df, stats)
+        png_bytes = generate_highres_png(df, stats)
+
+        st.download_button(
+            label="📄 Markdown 保存",
+            data=report_md.encode("utf-8"),
+            file_name="c109_analytics_report.md",
+            mime="text/markdown",
+            use_container_width=True,
+            key="sb_dl_md",
+        )
+        st.download_button(
+            label="📕 日本語 PDF 保存",
+            data=pdf_bytes,
+            file_name="c109_analytics_report.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+            key="sb_dl_pdf",
+        )
+        st.download_button(
+            label="🖼️ 高解像度 PNG 保存 (300DPI)",
+            data=png_bytes,
+            file_name="c109_analytics_300dpi.png",
+            mime="image/png",
+            use_container_width=True,
+            key="sb_dl_png",
+        )
+
+    with st.sidebar.expander("❓ 操作ガイド Q&A ボット (無料)", expanded=False):
+        guide_q = st.text_input("使い方を質問する", placeholder="例: PDF保存の方法 / 記憶学習とは？", key="sb_guide_input")
+        if guide_q.strip():
+            st.info(answer_guide_bot(guide_q))
+        else:
+            st.caption("キーワード例: `島` / `代表コメント` / `A/Bテスト` / `PDF`（APIトークン消費ゼロ）")
 
 
 def render_ab_report_tab(df: pd.DataFrame) -> None:
@@ -348,59 +437,15 @@ def render_ab_report_tab(df: pd.DataFrame) -> None:
     st.plotly_chart(fig_bayes, use_container_width=True)
 
     st.divider()
-    left, right = st.columns(2)
-    with left:
-        st.subheader("2. レポート自動出力 (Markdown / 日本語PDF / 高解像度PNG)")
-        report_md = generate_markdown_report(df, stats)
-        pdf_bytes = generate_pdf_report(df, stats)
-        png_bytes = generate_highres_png(df, stats)
-
-        dl1, dl2, dl3 = st.columns(3)
-        with dl1:
-            st.download_button(
-                label="📄 Markdown",
-                data=report_md.encode("utf-8"),
-                file_name="c109_analytics_report.md",
-                mime="text/markdown",
-                use_container_width=True,
-            )
-        with dl2:
-            st.download_button(
-                label="📕 日本語 PDF",
-                data=pdf_bytes,
-                file_name="c109_analytics_report.pdf",
-                mime="application/pdf",
-                type="primary",
-                use_container_width=True,
-            )
-        with dl3:
-            st.download_button(
-                label="🖼️ 高解像度 PNG",
-                data=png_bytes,
-                file_name="c109_analytics_300dpi.png",
-                mime="image/png",
-                use_container_width=True,
-            )
-
-        with st.expander("生成レポート（Markdown プレビュー）"):
-            st.markdown(report_md)
-
-        top_label = df["cluster_label"].mode().iloc[0] if "cluster_label" in df.columns and len(df) else "ライブ演出"
-        sdxl_prompt = (
-            f"anime key visual concept art inspired by '{top_label}', "
-            "cinematic stage lighting, elegant Japanese traditional motif accents, "
-            "high detail, vibrant crowd energy, masterpiece, 8k"
-        )
-        st.text_area(
-            "🎨 Colab SDXL コンセプトビジュアル用プロンプト（Phase 5 将来拡張：最注目クラスターを自動反映）",
-            value=sdxl_prompt,
-            height=85,
-        )
-
-    with right:
-        st.subheader("3. 操作ガイド Q&A ボット (APIトークン消費ゼロ)")
-        guide_q = st.text_input("使い方を質問する", placeholder="例: PDF出力の方法は？ / ベイズA/Bテストとは？")
-        if guide_q.strip():
-            st.info(answer_guide_bot(guide_q))
-        else:
-            st.caption("キーワード例: `UMAP` / `PuLP` / `A/Bテスト` / `PDF` / `PNG`")
+    top_label = df["cluster_label"].mode().iloc[0] if "cluster_label" in df.columns and len(df) else "ライブ演出"
+    sdxl_prompt = (
+        f"anime key visual concept art inspired by '{top_label}', "
+        "cinematic stage lighting, elegant Japanese traditional motif accents, "
+        "high detail, vibrant crowd energy, masterpiece, 8k"
+    )
+    st.text_area(
+        "🎨 Colab SDXL コンセプトビジュアル用プロンプト（Phase 5 将来拡張：最注目クラスターを自動反映）",
+        value=sdxl_prompt,
+        height=80,
+    )
+    st.caption("💡 レポート出力（Markdown / 日本語PDF / 300DPI PNG）と操作ガイド Q&A ボットは、どの画面からでも使えるよう左サイドバーへ常設しています。")
