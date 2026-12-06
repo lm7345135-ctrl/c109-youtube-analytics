@@ -1,4 +1,3 @@
-import math
 import time
 from typing import Any
 
@@ -7,141 +6,169 @@ import pandas as pd
 import pulp
 
 
-def _prepare_candidates(df: pd.DataFrame, max_pool: int = 60) -> pd.DataFrame:
-    """最適化の計算量を抑えつつ高品質な候補プールを作成"""
-    pool = df.copy()
-    if "comment_id" not in pool.columns:
-        pool["comment_id"] = [f"C{i:04d}" for i in range(len(pool))]
-    pool["token_cost"] = pool["text"].astype(str).str.len().clip(lower=15, upper=250)
-    pool["heat_score"] = (
-        np.log1p(pool["like_count"].clip(lower=0)) * 2.0
-        + np.log1p(pool["reply_count"].clip(lower=0)) * 1.5
-        + pool["sentiment"].clip(lower=0, upper=1) * 1.0
-    )
-    return pool.sort_values("heat_score", ascending=False).head(max_pool).reset_index(drop=True)
+def _prepare_candidates(df: pd.DataFrame, max_candidates: int = 80) -> pd.DataFrame:
+    if len(df) == 0:
+        return df.copy()
+    work = df.copy().reset_index(drop=True)
+    work["token_cost"] = work["text"].astype(str).str.len().clip(lower=15, upper=250).astype(int)
+    likes = work["like_count"].fillna(0).astype(float)
+    replies = work["reply_count"].fillna(0).astype(float)
+    sent = work["sentiment"].fillna(0.5).astype(float) if "sentiment" in work.columns else 0.5
+    work["heat_score"] = np.log1p(likes) * 2.0 + np.log1p(replies) * 1.5 + sent * 1.0
+
+    # 各クラスターから上位3件は必ず候補に含め、残りを熱量上位で埋める
+    must_idx: list[int] = []
+    if "cluster" in work.columns:
+        for _, grp in work.groupby("cluster"):
+            must_idx.extend(grp.sort_values("heat_score", ascending=False).head(3).index.tolist())
+    must_set = set(must_idx)
+    rest = work.drop(index=list(must_set)).sort_values("heat_score", ascending=False)
+    remain = max(0, max_candidates - len(must_set))
+    selected_idx = list(must_set) + rest.head(remain).index.tolist()
+    return work.loc[selected_idx].reset_index(drop=True)
 
 
 def solve_portfolio_pulp(
     df: pd.DataFrame,
-    max_items: int = 8,
-    max_tokens: int = 350,
+    max_items: int = 6,
+    max_tokens: int = 320,
     diversity_bonus: float = 4.0,
+    min_one_per_cluster: bool = True,
 ) -> dict[str, Any]:
-    """PuLP（整数線形計画法）による代表コメント最適ポートフォリオ抽出"""
+    """
+    PuLP (整数線形計画法) による代表コメント最適ポートフォリオ抽出。
+    min_one_per_cluster=True の場合、各クラスターから最低1件以上の選出制約を適用する
+    （件数・トークン予算が不足する場合は安全に自動緩和）。
+    """
     t0 = time.perf_counter()
-    pool = _prepare_candidates(df)
-    n = len(pool)
-    if n == 0:
-        return {"selected": pool, "objective": 0.0, "total_tokens": 0, "clusters_covered": 0, "elapsed_ms": 0.0}
+    cand = _prepare_candidates(df)
+    if len(cand) == 0:
+        return {
+            "selected": cand,
+            "objective": 0.0,
+            "total_tokens": 0,
+            "clusters_covered": 0,
+            "elapsed_ms": 0.0,
+            "min_one_enforced": False,
+        }
 
-    prob = pulp.LpProblem("CommentPortfolioKnapsack", pulp.LpMaximize)
-    x = [pulp.LpVariable(f"x_{i}", cat="Binary") for i in range(n)]
-    clusters = sorted(pool["cluster"].unique().tolist())
-    y = {c: pulp.LpVariable(f"y_{c}", cat="Binary") for c in clusters}
+    clusters = sorted(cand["cluster"].unique().tolist())
 
-    prob += (
-        pulp.lpSum(float(pool.loc[i, "heat_score"]) * x[i] for i in range(n))
-        + pulp.lpSum(diversity_bonus * y[c] for c in clusters)
-    )
+    def _run_ilp(enforce_min_one: bool) -> tuple[int, list[int], float]:
+        prob = pulp.LpProblem("CommentPortfolio", pulp.LpMaximize)
+        x = [pulp.LpVariable(f"x_{i}", cat="Binary") for i in range(len(cand))]
+        y = {c: pulp.LpVariable(f"y_{c}", cat="Binary") for c in clusters}
 
-    prob += pulp.lpSum(x) <= max_items
-    prob += pulp.lpSum(int(pool.loc[i, "token_cost"]) * x[i] for i in range(n)) <= max_tokens
+        prob += (
+            pulp.lpSum(float(cand.loc[i, "heat_score"]) * x[i] for i in range(len(cand)))
+            + float(diversity_bonus) * pulp.lpSum(y[c] for c in clusters)
+        )
+        prob += pulp.lpSum(x) <= int(max_items)
+        prob += pulp.lpSum(int(cand.loc[i, "token_cost"]) * x[i] for i in range(len(cand))) <= int(max_tokens)
 
-    for c in clusters:
-        idxs = pool.index[pool["cluster"] == c].tolist()
-        prob += y[c] <= pulp.lpSum(x[i] for i in idxs)
+        for c in clusters:
+            idxs = cand.index[cand["cluster"] == c].tolist()
+            prob += y[c] <= pulp.lpSum(x[i] for i in idxs)
+            if enforce_min_one:
+                prob += pulp.lpSum(x[i] for i in idxs) >= 1
 
-    prob.solve(pulp.PULP_CBC_CMD(msg=False))
-    chosen_idx = [i for i in range(n) if pulp.value(x[i]) and pulp.value(x[i]) > 0.5]
-    selected = pool.iloc[chosen_idx].copy()
+        status = prob.solve(pulp.PULP_CBC_CMD(msg=False))
+        chosen = [i for i in range(len(cand)) if pulp.value(x[i]) == 1]
+        obj = float(pulp.value(prob.objective) or 0.0)
+        return status, chosen, obj
 
+    can_enforce = bool(min_one_per_cluster and int(max_items) >= len(clusters))
+    enforced = False
+    status, chosen_idx, obj_val = _run_ilp(can_enforce)
+    if can_enforce and status == pulp.LpStatusOptimal:
+        enforced = True
+    elif can_enforce:
+        # トークン予算不足等で解なしの場合は自動で緩和して再求解
+        status, chosen_idx, obj_val = _run_ilp(False)
+
+    sel = cand.iloc[chosen_idx].sort_values("like_count", ascending=False).copy()
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     return {
-        "solver": "PuLP (Exact ILP)",
-        "status": pulp.LpStatus[prob.status],
-        "selected": selected,
-        "objective": round(float(pulp.value(prob.objective) or 0.0), 3),
-        "total_tokens": int(selected["token_cost"].sum()),
-        "clusters_covered": int(selected["cluster"].nunique()),
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "selected": sel,
+        "objective": round(obj_val, 3),
+        "total_tokens": int(sel["token_cost"].sum()) if len(sel) else 0,
+        "clusters_covered": int(sel["cluster"].nunique()) if len(sel) else 0,
+        "elapsed_ms": elapsed_ms,
+        "min_one_enforced": enforced,
     }
 
 
 def solve_portfolio_ga(
     df: pd.DataFrame,
-    max_items: int = 8,
-    max_tokens: int = 350,
+    max_items: int = 6,
+    max_tokens: int = 320,
     diversity_bonus: float = 4.0,
     pop_size: int = 40,
-    generations: int = 50,
-    seed: int = 42,
+    generations: int = 45,
 ) -> dict[str, Any]:
-    """遺伝的アルゴリズム（メタヒューリスティクス）による組合せ最適化"""
+    """遺伝的アルゴリズム (GA) によるメタヒューリスティクス近似解"""
     t0 = time.perf_counter()
-    pool = _prepare_candidates(df)
-    n = len(pool)
+    cand = _prepare_candidates(df)
+    n = len(cand)
     if n == 0:
-        return {"selected": pool, "objective": 0.0, "total_tokens": 0, "clusters_covered": 0, "elapsed_ms": 0.0}
+        return {"selected": cand, "objective": 0.0, "total_tokens": 0, "clusters_covered": 0, "elapsed_ms": 0.0}
 
-    rng = np.random.default_rng(seed)
-    heats = pool["heat_score"].to_numpy(dtype=float)
-    tokens = pool["token_cost"].to_numpy(dtype=int)
-    clusters = pool["cluster"].to_numpy()
+    rng = np.random.default_rng(42)
+    heats = cand["heat_score"].to_numpy(dtype=float)
+    tokens = cand["token_cost"].to_numpy(dtype=int)
+    clusters = cand["cluster"].to_numpy()
 
-    def repair(chrom: np.ndarray) -> np.ndarray:
-        c = chrom.copy()
-        while c.sum() > max_items or int((c * tokens).sum()) > max_tokens:
-            ones = np.where(c == 1)[0]
-            if len(ones) == 0:
-                break
-            ratios = heats[ones] / np.maximum(tokens[ones], 1)
-            drop_idx = ones[int(np.argmin(ratios))]
-            c[drop_idx] = 0
-        return c
+    def fitness(ind: np.ndarray) -> float:
+        idx = np.where(ind == 1)[0]
+        if len(idx) == 0 or len(idx) > max_items or int(tokens[idx].sum()) > max_tokens:
+            return -1e6
+        return float(heats[idx].sum() + diversity_bonus * len(np.unique(clusters[idx])))
 
-    def fitness(chrom: np.ndarray) -> float:
-        ones = np.where(chrom == 1)[0]
-        if len(ones) == 0:
-            return 0.0
-        return float(heats[ones].sum()) + diversity_bonus * float(len(set(clusters[ones])))
+    def repair(ind: np.ndarray) -> np.ndarray:
+        idx = np.where(ind == 1)[0].tolist()
+        rng.shuffle(idx)
+        kept = []
+        tok = 0
+        for i in idx:
+            if len(kept) < max_items and tok + tokens[i] <= max_tokens:
+                kept.append(i)
+                tok += int(tokens[i])
+        out = np.zeros(n, dtype=int)
+        out[kept] = 1
+        return out
 
-    population = []
-    for _ in range(pop_size):
-        chrom = (rng.random(n) < min(0.35, max_items / max(n, 1))).astype(int)
-        population.append(repair(chrom))
-
-    best_chrom = max(population, key=fitness)
-    best_fit = fitness(best_chrom)
+    pop = [repair((rng.random(n) < min(0.25, max_items / max(1, n))).astype(int)) for _ in range(pop_size)]
+    best_ind = pop[0]
+    best_fit = fitness(best_ind)
 
     for _ in range(generations):
-        scores = np.array([fitness(c) for c in population])
-        order = np.argsort(scores)[::-1]
-        if scores[order[0]] > best_fit:
-            best_fit = float(scores[order[0]])
-            best_chrom = population[order[0]].copy()
+        fits = np.array([fitness(ind) for ind in pop])
+        top_order = np.argsort(fits)[::-1]
+        if fits[top_order[0]] > best_fit:
+            best_fit = float(fits[top_order[0]])
+            best_ind = pop[top_order[0]].copy()
 
-        next_pop = [population[order[0]].copy(), population[order[1]].copy()]
+        elites = [pop[i].copy() for i in top_order[: max(4, pop_size // 4)]]
+        next_pop = elites.copy()
         while len(next_pop) < pop_size:
-            p1_idx = int(rng.choice(order[: max(4, pop_size // 2)]))
-            p2_idx = int(rng.choice(order[: max(4, pop_size // 2)]))
-            p1, p2 = population[p1_idx], population[p2_idx]
-            cut = int(rng.integers(1, max(2, n)))
-            child = np.concatenate([p1[:cut], p2[cut:]])
-            mut_mask = rng.random(n) < (1.5 / max(n, 1))
-            child = np.where(mut_mask, 1 - child, child)
+            p1 = elites[int(rng.integers(0, len(elites)))]
+            p2 = elites[int(rng.integers(0, len(elites)))]
+            mask = rng.random(n) < 0.5
+            child = np.where(mask, p1, p2)
+            mut = rng.random(n) < (1.0 / max(10, n))
+            child = np.bitwise_xor(child, mut.astype(int))
             next_pop.append(repair(child))
-        population = next_pop
+        pop = next_pop
 
-    chosen_idx = np.where(best_chrom == 1)[0].tolist()
-    selected = pool.iloc[chosen_idx].copy()
-
+    chosen_idx = np.where(best_ind == 1)[0].tolist()
+    sel = cand.iloc[chosen_idx].sort_values("like_count", ascending=False).copy()
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     return {
-        "solver": "Genetic Algorithm (Metaheuristics)",
-        "status": "Converged",
-        "selected": selected,
-        "objective": round(best_fit, 3),
-        "total_tokens": int(selected["token_cost"].sum()),
-        "clusters_covered": int(selected["cluster"].nunique()),
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "selected": sel,
+        "objective": round(max(0.0, best_fit), 3),
+        "total_tokens": int(sel["token_cost"].sum()) if len(sel) else 0,
+        "clusters_covered": int(sel["cluster"].nunique()) if len(sel) else 0,
+        "elapsed_ms": elapsed_ms,
     }
 
 
@@ -150,51 +177,40 @@ def recommend_islands_bayesian(
     kappa: float = 1.2,
     island_feedback: dict[int, dict[str, float]] | None = None,
 ) -> pd.DataFrame:
-    """
-    ベイズ最適化の獲得関数（UCB / クリック報酬更新付き）で注目すべき「島」を動的推薦。
-    - 事前特徴（平均いいね・返信数・感情分散）に加え、ユーザーの深掘りクリック報酬を事後平均へ反映。
-    """
+    """ベイズ最適化（UCB 獲得関数）＋ユーザー深掘りクリック報酬による注目「島」レコメンド"""
+    if len(df) == 0:
+        return pd.DataFrame()
     feedback = island_feedback or {}
     total_clicks = sum(int(v.get("clicks", 0)) for v in feedback.values())
-    rows = []
-    total_n = max(1, len(df))
 
+    rows = []
     for cid, grp in df.groupby("cluster"):
         cid_int = int(cid)
-        label = grp["cluster_label"].iloc[0] if "cluster_label" in grp.columns else f"島{cid_int}"
+        label = str(grp["cluster_label"].iloc[0]) if "cluster_label" in grp.columns else f"島{cid_int}"
         n = len(grp)
         mean_like = float(grp["like_count"].mean())
-        mean_reply = float(grp["reply_count"].mean())
-        mean_sent = float(grp["sentiment"].mean())
-        sent_std = float(grp["sentiment"].std(ddof=0)) if n > 1 else 0.0
-
-        prior_value = math.log1p(mean_like) * 0.55 + mean_reply * 0.35 + sent_std * 2.5
+        sent_std = float(grp["sentiment"].std(ddof=0)) if "sentiment" in grp.columns else 0.05
 
         fb = feedback.get(cid_int, {"clicks": 0, "reward_sum": 0.0})
         clicks = int(fb.get("clicks", 0))
         reward_sum = float(fb.get("reward_sum", 0.0))
-        posterior_mean = (prior_value * 2.0 + reward_sum * 3.0) / (2.0 + clicks)
 
-        exploration = kappa * math.sqrt(math.log(total_n + total_clicks + 2) / (1.0 + clicks + n * 0.05))
-        ucb_acquisition = posterior_mean + exploration
+        base_mean = np.log1p(mean_like) * 0.65 + sent_std * 3.0
+        post_mean = (base_mean + reward_sum) / (1.0 + clicks)
+        exploration = float(kappa) * np.sqrt(np.log(total_clicks + 2.0) / (clicks + 1.0)) + (0.6 / np.sqrt(n))
+        ucb = post_mean + exploration
 
-        if sent_std >= 0.095 or mean_reply >= 1.8:
-            island_type = "🔥 意見対立・議論の島"
-        elif mean_sent >= 0.85:
-            island_type = "💎 深い共感の島"
-        else:
-            island_type = "🌱 注目トレンドの島"
-
+        island_type = "🔥 意見対立・議論の島" if sent_std >= 0.08 else "✨ 深い共感・熱量の島"
         rows.append(
             {
                 "cluster": cid_int,
                 "島ラベル": label,
                 "タイプ判定": island_type,
                 "コメント数": n,
-                "平均いいね": round(mean_like, 1),
                 "感情標準偏差(対立度)": round(sent_std, 3),
                 "深掘り学習回数": clicks,
-                "ベイズ獲得スコア(UCB)": round(ucb_acquisition, 3),
+                "ベイズ獲得スコア(UCB)": round(float(ucb), 3),
             }
         )
+
     return pd.DataFrame(rows).sort_values("ベイズ獲得スコア(UCB)", ascending=False).reset_index(drop=True)

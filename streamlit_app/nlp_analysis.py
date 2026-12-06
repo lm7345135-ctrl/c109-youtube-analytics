@@ -17,7 +17,7 @@ POS_LEXICON = {
     "つよい": 0.7, "強い": 0.6, "ありがとう": 0.8, "感謝": 0.8, "優勝": 0.8, "神回": 1.0,
     "雅": 0.8, "エモい": 0.8, "良き": 0.7, "良い": 0.7, "いい": 0.5, "ナイス": 0.7,
     "chills": 1.0, "amazing": 0.9, "love": 0.9, "best": 0.9, "great": 0.8, "next level": 1.0,
-    "미쳤": 0.9, "소름": 1.0, "레전드": 1.0, "太神": 1.0, "感動": 0.9,
+    "미쳤": 0.9, "소름": 1.0, "레전드": 1.0, "太神": 1.0,
 }
 
 NEG_LEXICON = {
@@ -33,17 +33,31 @@ NEGATION_PATTERNS = ("ない", "なく", "じゃな", "ではな", "ません", 
 INTENSIFIERS = ("マジで", "本当に", "超", "すごく", "めっちゃ", "過去最高", "ガチで", "honestly", "really", "so ")
 ADVERSATIVES = ("けど", "けれど", "だが", "しかし", "のに", "が、", "but ", "however")
 
+POLARITY_JA_MAP = {
+    "positive": "ポジティブのみ",
+    "negative": "ネガティブのみ",
+    "both": "両方（混在）",
+    "neutral": "いずれでもない（中立）",
+}
+
 
 def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
     """
-    文脈精査型ポジネガ診断（否定反転・逆接後半重視・強意語・SNSスラング対応）。
-    pos_score, neg_score, sentiment (0〜1), polarity (positive/negative/neutral) を返す。
+    文脈精査型ポジネガ診断（否定反転・逆接・強意語・SNSスラング対応）。
+    4分類: positive / negative / both（混在） / neutral（いずれでもない）
+    および pos_score (0〜1), neg_score (0〜1), pos_neg_ratio を返す。
     """
     s = str(text).strip()
     if not s:
-        return {"pos_score": 0.0, "neg_score": 0.0, "sentiment": 0.5, "polarity": "neutral"}
+        return {
+            "pos_score": 0.0,
+            "neg_score": 0.0,
+            "sentiment": 0.5,
+            "polarity": "neutral",
+            "pos_neg_ratio": "ポジ 0.00 : ネガ 0.00",
+        }
 
-    # 逆接がある場合は後半の文脈を重視（前半 0.6 / 後半 1.4）
+    # 逆接がある場合は前半・後半を分けて評価（後半の文脈をやや重視）
     clauses = [s]
     weights = [1.0]
     for adv in ADVERSATIVES:
@@ -51,7 +65,7 @@ def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
             idx = s.lower().rfind(adv)
             if 0 < idx < len(s) - 2:
                 clauses = [s[:idx], s[idx + len(adv):]]
-                weights = [0.6, 1.4]
+                weights = [0.75, 1.25]
                 break
 
     pos_total = 0.0
@@ -79,19 +93,20 @@ def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
                 else:
                     neg_total += val * w * boost
 
-    # 感嘆符・いいね数による共感度の微補正（ネガティブ優位時は押し上げない）
     if pos_total > neg_total and ("!" in s or "！" in s or "👏" in s or "❤" in s or "✨" in s):
         pos_total += 0.25
     if pos_total == 0.0 and neg_total == 0.0 and likes >= 50:
-        pos_total += 0.35
+        pos_total += 0.30
 
     pos_prob = float(1.0 - np.exp(-pos_total))
     neg_prob = float(1.0 - np.exp(-neg_total))
     sentiment = float(np.clip(0.5 + 0.48 * (pos_prob - neg_prob), 0.02, 0.98))
 
-    if pos_prob >= 0.35 and pos_prob >= neg_prob + 0.12:
+    if pos_prob >= 0.28 and neg_prob >= 0.25:
+        polarity = "both"
+    elif pos_prob >= 0.30 and pos_prob >= neg_prob + 0.10:
         polarity = "positive"
-    elif neg_prob >= 0.30 and neg_prob >= pos_prob + 0.08:
+    elif neg_prob >= 0.25 and neg_prob >= pos_prob + 0.08:
         polarity = "negative"
     else:
         polarity = "neutral"
@@ -101,18 +116,19 @@ def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
         "neg_score": round(neg_prob, 3),
         "sentiment": round(sentiment, 3),
         "polarity": polarity,
+        "pos_neg_ratio": f"ポジ {pos_prob:.2f} : ネガ {neg_prob:.2f}",
     }
 
 
 def enrich_sentiment_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """DataFrame に pos_score / neg_score / polarity / sentiment を付与"""
+    """DataFrame に pos_score / neg_score / polarity / polarity_ja / pos_neg_ratio / sentiment を付与"""
     out = df.copy()
     if len(out) == 0:
-        for col in ("pos_score", "neg_score", "polarity"):
+        for col in ("pos_score", "neg_score", "polarity", "polarity_ja", "pos_neg_ratio"):
             out[col] = []
         return out
 
-    if {"pos_score", "neg_score", "polarity"}.issubset(out.columns):
+    if {"pos_score", "neg_score", "polarity", "pos_neg_ratio", "polarity_ja"}.issubset(out.columns):
         return out
 
     scores = [
@@ -122,6 +138,8 @@ def enrich_sentiment_columns(df: pd.DataFrame) -> pd.DataFrame:
     out["pos_score"] = [s["pos_score"] for s in scores]
     out["neg_score"] = [s["neg_score"] for s in scores]
     out["polarity"] = [s["polarity"] for s in scores]
+    out["polarity_ja"] = [POLARITY_JA_MAP.get(s["polarity"], "いずれでもない（中立）") for s in scores]
+    out["pos_neg_ratio"] = [s["pos_neg_ratio"] for s in scores]
     out["sentiment"] = [s["sentiment"] for s in scores]
     return out
 
@@ -163,7 +181,6 @@ def recluster_with_constraints(
     vectorizer = TfidfVectorizer(analyzer="char", ngram_range=(2, 3), max_features=600)
     tfidf = vectorizer.fit_transform(texts)
 
-    # 2次元投影（SVD）
     n_comp = min(2, tfidf.shape[1] - 1, n - 1)
     if n_comp >= 2:
         svd = TruncatedSVD(n_components=2, random_state=42)
@@ -174,12 +191,10 @@ def recluster_with_constraints(
         out["umap_x"] = np.arange(n, dtype=float)
         out["umap_y"] = np.zeros(n, dtype=float)
 
-    # KMeans クラスタリング
     k = max(2, min(int(n_clusters), n))
     km = KMeans(n_clusters=k, random_state=42, n_init=10)
     raw_labels = km.fit_predict(tfidf)
 
-    # 各コメントと所属クラスター重心との文脈コサイン類似度を算出
     dense_centroids = km.cluster_centers_
     sims = np.zeros(n, dtype=float)
     final_labels = raw_labels.copy()
@@ -188,7 +203,7 @@ def recluster_with_constraints(
         sim_val = float(cosine_similarity(tfidf[i], dense_centroids[c].reshape(1, -1))[0, 0])
         sims[i] = round(sim_val, 3)
         if sim_val < float(min_similarity):
-            final_labels[i] = -1  # 文脈類似度閾値未満は独立・その他クラスターへ分離
+            final_labels[i] = -1
 
     out["context_similarity"] = sims
     out["cluster"] = final_labels
@@ -222,6 +237,7 @@ def parse_top_replies(raw_replies: Any, max_n: int = 3) -> list[dict[str, Any]]:
     sorted_items = sorted(items, key=lambda x: int(x.get("like_count", 0) or 0), reverse=True)
     return sorted_items[:max_n]
 
+
 def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
     """
     単発コメントデータから誠実に定量算出できる多面的な特徴量
@@ -248,6 +264,8 @@ def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
             styles.append("💬 議論・質問型（会話・意見交換）")
         elif length >= 60:
             styles.append("📝 長文考察・感想型（詳細な文脈記述）")
+        elif polarity == "both":
+            styles.append("⚖️ 両面評価・葛藤型（ポジネガ混在）")
         elif polarity == "negative":
             styles.append("⚠️ 批判・改善要望型（ネガティブ文脈）")
         elif has_excitement or polarity == "positive":
