@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -15,6 +16,8 @@ def test_streamlit_app_files_exist():
     assert (APP_DIR / "optimizers.py").exists()
     assert (APP_DIR / "persona_ai.py").exists()
     assert (APP_DIR / "ab_testing_report.py").exists()
+    assert (APP_DIR / "nlp_analysis.py").exists()
+    assert (APP_DIR / "data_sources.py").exists()
 
 
 def test_ab_statistics_no_double_counting():
@@ -105,3 +108,75 @@ def test_qa_player_bot_full_journey():
     vote_btns[0].click().run()
     assert not at.exception
     assert len(at.session_state["ab_logs"]) == initial_votes + 1
+
+
+def test_context_sentiment_negation_and_adversative():
+    """否定反転・逆接・スラングを文脈精査してポジネガ分離できること"""
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+    from nlp_analysis import score_context_sentiment
+
+    pos = score_context_sentiment("今回のライブ演出は本当に神回で鳥肌が立った！")
+    neg = score_context_sentiment("期待してたけど、課金圧がきつくて正直改悪で最悪だった")
+    flipped = score_context_sentiment("全然最高じゃないし、良くない")
+
+    assert pos["polarity"] == "positive"
+    assert neg["polarity"] == "negative"
+    assert flipped["neg_score"] > flipped["pos_score"]
+
+
+def test_dynamic_recluster_and_similarity_threshold():
+    """クラスター数と文脈類似度閾値で動的に再クラスタリングできること"""
+    pytest.importorskip("sklearn")
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+    import pandas as pd
+    from nlp_analysis import recluster_with_constraints
+
+    df = pd.DataFrame(
+        {
+            "comment_id": [f"T{i}" for i in range(12)],
+            "text": [
+                "ライブ演出と照明が最高", "ライブのカメラワーク神", "ライブ音響が鳥肌",
+                "ガチャ天井で爆死した", "ガチャ確率と課金圧きつい", "ガチャ更新が気になる",
+                "勝負服のデザインが雅", "衣装の和風モチーフ美しい", "勝負服の色使い好き",
+                "abcdefg12345", "zzzzz99999", "全く無関係な文字列テスト",
+            ],
+            "like_count": [100] * 12,
+            "reply_count": [1] * 12,
+        }
+    )
+    res = recluster_with_constraints(df, n_clusters=3, min_similarity=0.75)
+    assert "context_similarity" in res.columns
+    assert {"umap_x", "umap_y", "cluster_label"}.issubset(res.columns)
+    assert -1 in set(res["cluster"].tolist())
+
+
+def test_x_dom_json_upload_and_top3_replies():
+    """X 拡張機能の DOM 抽出 JSON と返信上位3件のパースが正常動作すること"""
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+    from data_sources import parse_x_dom_upload
+    from nlp_analysis import parse_top_replies
+
+    sample = [
+        {
+            "tweet_id": "X001",
+            "text": "新イベントの演出が最高すぎる！",
+            "like_count": 320,
+            "reply_count": 4,
+            "top_replies": [
+                {"text": "返信A", "like_count": 5},
+                {"text": "返信B（1位）", "like_count": 50},
+                {"text": "返信C（2位）", "like_count": 30},
+                {"text": "返信D（3位）", "like_count": 15},
+            ],
+        }
+    ]
+    df_x, msg = parse_x_dom_upload(json.dumps(sample).encode("utf-8"), "x_dom.json", "X検索")
+    assert len(df_x) == 1
+    assert "読込成功" in msg
+
+    top3 = parse_top_replies(df_x.iloc[0]["top_replies"], max_n=3)
+    assert len(top3) == 3
+    assert [r["like_count"] for r in top3] == [50, 30, 15]
