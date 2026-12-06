@@ -1165,8 +1165,8 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
 
     # 上位エンゲージメントコメント（ホバー返信3件ポップアップ ＋ 採用中AI要約列連動）
     _, active_model_name, summary_map = get_active_summary_model_and_map(working_df)
-    st.subheader("上位エンゲージメントコメント（各島最低1件保証 ＆ ホバーで返信上位3件）")
-    st.caption(f"✨ AI要約列の適用モデル: `{active_model_name}`（下のパネル3「AI要約モデルの選考」で採用が多いモデルへ自動切替）")
+    st.subheader("上位エンゲージメントコメント（各島最低1件保証 ＆ 行クリックで返信上位3件）")
+    st.caption(f"✨ AI要約列の適用モデル: `{active_model_name}`（下のパネル3「AI要約モデルの選考」で採用が多いモデルへ自動切替）｜💡 **表の行をクリック／タッチすると、下に返信上位3件が表示されます**")
 
     polarity_filter = st.radio(
         "文脈の感情分類で絞り込み",
@@ -1177,7 +1177,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     ranked_base = working_df.copy()
     if polarity_filter != "すべて表示":
         ranked_base = ranked_base[ranked_base["polarity_ja"] == polarity_filter]
-    ranked = select_top_comments_balanced(ranked_base, top_n=15)
+    ranked = select_top_comments_balanced(ranked_base, top_n=15).reset_index(drop=True)
 
     ranked_view = ranked.copy()
     ranked_view["ai_summary"] = ranked_view["cluster_label"].map(lambda x: summary_map.get(str(x), "-"))
@@ -1195,27 +1195,36 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         "text": "コメント本文",
         "ai_summary": "✨ AI要約（採用中モデル）",
     }
-    st.dataframe(
+    table_event = st.dataframe(
         ranked_view[display_cols].rename(columns=rename_map),
         use_container_width=True,
         hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="top_comments_table",
         column_config={
             "コメント本文": st.column_config.TextColumn(width="large"),
             "✨ AI要約（採用中モデル）": st.column_config.TextColumn(width="large"),
         },
     )
 
-    has_any_replies = False
-    for _, row in ranked.iterrows():
-        replies = parse_top_replies(row.get("top_replies"), max_n=3)
-        if replies:
-            has_any_replies = True
-            with st.expander(f"💬 返信上位{len(replies)}件を見る｜👍 {int(row['like_count'])} — {str(row['text'])[:50]}..."):
-                for idx_r, rep in enumerate(replies, start=1):
-                    st.markdown(f"**{idx_r}位** (👍 {int(rep.get('like_count', 0))}) {rep.get('text', '')}")
-    if not has_any_replies:
-        st.caption("※ 現在の蓄積データには返信本文が含まれていません。左サイドバーの「🧪 返信付きサンプルで体験」または「API 直接取得」で、いいね上位 3 件の返信展開をすぐ体験できます。")
-
+    selected_rows = table_event.selection.rows if hasattr(table_event, "selection") and table_event.selection else []
+    if selected_rows:
+        sel_idx = selected_rows[0]
+        if 0 <= sel_idx < len(ranked):
+            sel_row = ranked.iloc[sel_idx]
+            replies = parse_top_replies(sel_row.get("top_replies"), max_n=3)
+            with st.container(border=True):
+                st.markdown(f"**💬 選択中のコメント（👍 {int(sel_row['like_count'])} / `{sel_row['cluster_label']}`）**")
+                st.write(str(sel_row["text"]))
+                if replies:
+                    st.markdown(f"**返信上位 {len(replies)} 件:**")
+                    for idx_r, rep in enumerate(replies, start=1):
+                        st.markdown(f"- **{idx_r}位** (👍 {int(rep.get('like_count', 0))}) {rep.get('text', '')}")
+                else:
+                    st.caption("※ このコメントには返信データがありません。返信付きの行を選ぶか、左サイドバーの「🧪 返信付きサンプルで体験」でお試しください。")
+    else:
+        st.caption("👆 返信を見たいコメントの行（左端のチェックボックスまたは行内）をクリック／タッチしてください。")
         # 重複を解消した 3 パネル構成（PDF 要件 100% 維持）
     st.divider()
     with st.expander(
