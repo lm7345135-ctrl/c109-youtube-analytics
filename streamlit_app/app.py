@@ -1179,9 +1179,44 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         ranked_base = ranked_base[ranked_base["polarity_ja"] == polarity_filter]
     ranked = select_top_comments_balanced(ranked_base, top_n=15)
 
-    st.markdown(build_hover_popup_ranking_html(ranked, summary_map), unsafe_allow_html=True)
+    ranked_view = ranked.copy()
+    ranked_view["ai_summary"] = ranked_view["cluster_label"].map(lambda x: summary_map.get(str(x), "-"))
+    display_cols = [
+        c
+        for c in ["cluster_label", "like_count", "reply_count", "polarity_ja", "pos_neg_ratio", "text", "ai_summary"]
+        if c in ranked_view.columns
+    ]
+    rename_map = {
+        "cluster_label": "島ラベル",
+        "like_count": "いいね数",
+        "reply_count": "返信数",
+        "polarity_ja": "文脈分類",
+        "pos_neg_ratio": "ポジネガ比率 (0〜1)",
+        "text": "コメント本文",
+        "ai_summary": "✨ AI要約（採用中モデル）",
+    }
+    st.dataframe(
+        ranked_view[display_cols].rename(columns=rename_map),
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "コメント本文": st.column_config.TextColumn(width="large"),
+            "✨ AI要約（採用中モデル）": st.column_config.TextColumn(width="large"),
+        },
+    )
 
-    # 重複を解消した 3 パネル構成（PDF 要件 100% 維持）
+    has_any_replies = False
+    for _, row in ranked.iterrows():
+        replies = parse_top_replies(row.get("top_replies"), max_n=3)
+        if replies:
+            has_any_replies = True
+            with st.expander(f"💬 返信上位{len(replies)}件を見る｜👍 {int(row['like_count'])} — {str(row['text'])[:50]}..."):
+                for idx_r, rep in enumerate(replies, start=1):
+                    st.markdown(f"**{idx_r}位** (👍 {int(rep.get('like_count', 0))}) {rep.get('text', '')}")
+    if not has_any_replies:
+        st.caption("※ 現在の蓄積データには返信本文が含まれていません。左サイドバーの「🧪 返信付きサンプルで体験」または「API 直接取得」で、いいね上位 3 件の返信展開をすぐ体験できます。")
+
+        # 重複を解消した 3 パネル構成（PDF 要件 100% 維持）
     st.divider()
     with st.expander(
         "📌 1. 企画書・AI要約用「ベスト引用コメント集」自動作成（PuLP / GA 切替・記憶学習）",
