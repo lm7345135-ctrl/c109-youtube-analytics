@@ -1,13 +1,22 @@
 import datetime
+import io
 import random
 from typing import Any
 
+import matplotlib
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.pdfgen import canvas
 from scipy.stats import binomtest, chisquare
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 
 BLIND_PAIRS = [
@@ -44,25 +53,19 @@ def _init_ab_state() -> None:
 
 
 def compute_ab_statistics(logs: list[dict[str, str]]) -> dict[str, Any]:
-    """
-    1標本カイ二乗適合度検定（H0: 勝率50:50）、厳密二項検定（小標本対応）、
-    およびベイズ A/B テスト（Beta事後分布モンテカルロ）を算出。
-    """
+    """1標本カイ二乗適合度検定、厳密二項検定、ベイズ A/B テスト（Beta事後分布）を算出"""
     q_wins = sum(1 for x in logs if x["winner"] == "qlora_local")
     g_wins = sum(1 for x in logs if x["winner"] == "gemini_api")
     total = q_wins + g_wins
 
-    # 1標本カイ二乗適合度検定（二重計上なし）
     chi2_p = 1.0
     if total >= 2:
         chi2_p = float(chisquare(f_obs=[q_wins, g_wins], f_exp=[total / 2.0, total / 2.0]).pvalue)
 
-    # 厳密二項検定（期待度数 < 5 の小標本でも厳密）
     binom_p = 1.0
     if total >= 1:
         binom_p = float(binomtest(k=max(q_wins, g_wins), n=total, p=0.5, alternative="two-sided").pvalue)
 
-    # ベイズ A/B テスト: Beta(1 + wins, 1 + losses)
     rng = np.random.default_rng(42)
     samples_q = rng.beta(1 + q_wins, 1 + g_wins, size=10000)
     samples_g = rng.beta(1 + g_wins, 1 + q_wins, size=10000)
@@ -144,18 +147,128 @@ def generate_markdown_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
+    """出版・ポートフォリオ用の高解像度 PNG（300 DPI）を生成（Linux環境でも文字化けゼロのASCIIラベル）"""
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5), dpi=300)
+
+    # 左: 2D Cluster Map (UMAP / SVD)
+    ax0 = axes[0]
+    clusters = sorted(df["cluster"].unique()) if len(df) else []
+    cmap = plt.get_cmap("tab10")
+    for idx, cid in enumerate(clusters):
+        sub = df[df["cluster"] == cid]
+        sizes = np.clip(sub["like_count"].to_numpy(dtype=float) * 0.4 + 25.0, 25.0, 260.0)
+        ax0.scatter(
+            sub["umap_x"],
+            sub["umap_y"],
+            s=sizes,
+            alpha=0.75,
+            color=cmap(idx % 10),
+            label=f"Cluster {cid} (n={len(sub)})",
+            edgecolors="white",
+            linewidths=0.5,
+        )
+    ax0.set_title("Comment Island Map (2D Projection x Likes)", fontsize=11, fontweight="bold")
+    ax0.set_xlabel("Dim 1")
+    ax0.set_ylabel("Dim 2")
+    ax0.grid(True, linestyle="--", alpha=0.3)
+    if clusters:
+        ax0.legend(fontsize=8, loc="best")
+
+    # 右: Bayesian A/B Posterior Probability
+    ax1 = axes[1]
+    labels = ["P(QLoRA > Gemini)", "P(Gemini > QLoRA)"]
+    vals = [ab_stats["prob_qlora_better"], ab_stats["prob_gemini_better"]]
+    bars = ax1.bar(labels, vals, color=["#4C78A8", "#F58518"], width=0.5)
+    ax1.set_ylim(0, 105)
+    ax1.set_ylabel("Posterior Probability (%)")
+    ax1.set_title(
+        f"Bayesian A/B Test (n={ab_stats['total_votes']}, binom p={ab_stats['binom_p_value']})",
+        fontsize=11,
+        fontweight="bold",
+    )
+    ax1.grid(axis="y", linestyle="--", alpha=0.3)
+    for bar, v in zip(bars, vals):
+        ax1.text(bar.get_x() + bar.get_width() / 2.0, v + 2.0, f"{v:.1f}%", ha="center", va="bottom", fontsize=10, fontweight="bold")
+
+    fig.suptitle(
+        f"C109 YouTube Analytics Snapshot | Comments: {len(df)} | Avg Likes: {df['like_count'].mean():.1f}",
+        fontsize=12,
+        fontweight="bold",
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.94])
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=300)
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
+    """ReportLab + 組み込み日本語 CID フォント（HeiseiKakuGo-W5）による日本語 PDF レポート生成"""
+    font_name = "HeiseiKakuGo-W5"
+    try:
+        pdfmetrics.registerFont(UnicodeCIDFont(font_name))
+    except Exception:
+        font_name = "Helvetica"
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    width, height = A4
+    y = height - 48
+
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    pos_rate = float((df["sentiment"] >= 0.7).mean() * 100) if len(df) else 0.0
+    avg_like = float(df["like_count"].mean()) if len(df) else 0.0
+
+    def draw_line(text: str, size: int = 10, step: int = 16) -> None:
+        nonlocal y
+        if y < 55:
+            c.showPage()
+            y = height - 48
+        c.setFont(font_name, size)
+        c.drawString(42, y, text)
+        y -= step
+
+    draw_line("C109 YouTube Analytics & MLOps Studio レポート", size=15, step=22)
+    draw_line(f"出力日時: {now}", size=9, step=20)
+
+    draw_line("1. エグゼクティブ・サマリー", size=12, step=18)
+    draw_line(f"・対象コメント総数: {len(df):,} 件 / 抽出クラスター（島）数: {df['cluster'].nunique() if len(df) else 0}")
+    draw_line(f"・平均いいね数: {avg_like:.1f} / ポジティブ共感率: {pos_rate:.1f}%", step=22)
+
+    draw_line("2. ブラインド A/B テスト ＆ 統計検定結果", size=12, step=18)
+    draw_line(f"・総投票数: {ab_stats['total_votes']} 件 (QLoRA: {ab_stats['qlora_wins']}勝 / Gemini: {ab_stats['gemini_wins']}勝)")
+    draw_line(f"・1標本カイ二乗適合度検定 p 値: {ab_stats['chi2_p_value']} / 厳密二項検定 p 値: {ab_stats['binom_p_value']}")
+    draw_line(f"・ベイズ事後確率: P(QLoRA > Gemini) = {ab_stats['prob_qlora_better']}% | P(Gemini > QLoRA) = {ab_stats['prob_gemini_better']}%", step=22)
+
+    draw_line("3. 上位エンゲージメントコメント（Top 5）", size=12, step=18)
+    for idx, (_, row) in enumerate(df.sort_values("like_count", ascending=False).head(5).iterrows(), start=1):
+        label = str(row.get("cluster_label", f"島{row.get('cluster', 0)}"))
+        snippet = str(row["text"]).replace("\n", " ")[:44]
+        draw_line(f"{idx}. [{label}] (いいね:{int(row['like_count'])}) {snippet}", size=9, step=15)
+
+    y -= 8
+    draw_line("4. 次回企画アクション案", size=12, step=18)
+    draw_line("・高共感クラスターの演出・BGM構成を次回イベントの軸として強化する。")
+    draw_line("・意見対立クラスターの論点を事前FAQ・配信内解説でフォローし離脱予備軍を定着させる。")
+
+    c.save()
+    return buf.getvalue()
+
+
 def answer_guide_bot(query: str) -> str:
     """ダッシュボード操作ガイド Q&A ボット"""
     q = query.lower()
     if "島" in q or "umap" in q or "散布図" in q:
-        return "「コメントの島」タブでは、多言語E5埋め込みをUMAPで2次元圧縮した散布図を表示しています。いいね数スライダーとAND/OR検索で注目コメントを即座に絞り込めます。"
+        return "「コメントの島」タブでは、コメントの2次元マップを表示しています。いいね数スライダーとAND/OR検索で注目コメントを即座に絞り込めます。"
     if "pulp" in q or "遺伝" in q or "最適" in q:
         return "「最適化 ＆ ペルソナAI」タブでは、トークン予算と表示枠の制約下で熱量と多様性を最大化するコメント群を、PuLP（厳密解）と遺伝的アルゴリズム（GA）で同時比較できます。"
     if "a/b" in q or "ab" in q or "ベイズ" in q or "ucb" in q:
-        return "「A/Bテスト ＆ レポート」タブで優れた要約を選ぶと、モデル名が事後開示され、1標本カイ二乗適合度検定・厳密二項検定・ベイズ勝率が更新されます。サイドバーに認証トークンを入れれば Cloud Run / Firestore の UCB 報酬もリアルタイム更新されます。"
-    if "レポート" in q or "出力" in q or "ダウンロード" in q:
-        return "「A/Bテスト ＆ レポート」タブの「Markdown レポートをダウンロード」ボタンから、KPI・上位コメント・統計検定結果をまとめたレポートをワンクリックで保存できます。"
-    return "このスタジオでは ①コメントの島探索、②KPI分解＆ジャーニー分析、③PuLP/GA最適化＆チャット型ペルソナインタビュー、④ブラインドA/Bテスト＆レポート出力 を一連の画面で実行できます。知りたい機能名（例: UMAP / PuLP / A/Bテスト / レポート）を入力してください。"
+        return "「A/Bテスト ＆ レポート」タブで優れた要約を選ぶと、モデル名が事後開示され、1標本カイ二乗適合度検定・厳密二項検定・ベイズ勝率が更新されます。"
+    if "レポート" in q or "pdf" in q or "png" in q or "出力" in q or "ダウンロード" in q:
+        return "「A/Bテスト ＆ レポート」タブから、Markdown・日本語 PDF・高解像度 PNG（300 DPI）の 3 形式でワンクリック出力できます。"
+    return "このスタジオでは ①コメントの島探索、②KPI分解＆ジャーニー分析、③PuLP/GA最適化＆チャット型ペルソナ＆多言語ナビ、④ブラインドA/Bテスト＆PDF/PNG出力 を実行できます。知りたい機能名を入力してください。"
 
 
 def render_ab_report_tab(df: pd.DataFrame) -> None:
@@ -216,16 +329,39 @@ def render_ab_report_tab(df: pd.DataFrame) -> None:
     st.divider()
     left, right = st.columns(2)
     with left:
-        st.subheader("2. レポート自動出力 ＆ SDXL 企画プロンプト")
+        st.subheader("2. レポート自動出力（Markdown / PDF / 300 DPI PNG）")
         report_md = generate_markdown_report(df, stats)
-        st.download_button(
-            label="📄 Markdown レポートをダウンロード",
-            data=report_md.encode("utf-8"),
-            file_name="c109_analytics_report.md",
-            mime="text/markdown",
-            type="primary",
-        )
-        with st.expander("生成レポートをプレビュー"):
+        pdf_bytes = generate_pdf_report(df, stats)
+        png_bytes = generate_highres_png(df, stats)
+
+        dl1, dl2, dl3 = st.columns(3)
+        with dl1:
+            st.download_button(
+                label="📄 Markdown",
+                data=report_md.encode("utf-8"),
+                file_name="c109_analytics_report.md",
+                mime="text/markdown",
+                use_container_width=True,
+            )
+        with dl2:
+            st.download_button(
+                label="📕 日本語 PDF",
+                data=pdf_bytes,
+                file_name="c109_analytics_report.pdf",
+                mime="application/pdf",
+                type="primary",
+                use_container_width=True,
+            )
+        with dl3:
+            st.download_button(
+                label="🖼️ 高解像度 PNG",
+                data=png_bytes,
+                file_name="c109_analytics_300dpi.png",
+                mime="image/png",
+                use_container_width=True,
+            )
+
+        with st.expander("生成レポート（Markdown プレビュー）"):
             st.markdown(report_md)
 
         top_label = df["cluster_label"].mode().iloc[0] if "cluster_label" in df.columns and len(df) else "ライブ演出"
@@ -234,12 +370,12 @@ def render_ab_report_tab(df: pd.DataFrame) -> None:
             "cinematic stage lighting, elegant Japanese traditional motif accents, "
             "high detail, vibrant crowd energy, masterpiece, 8k"
         )
-        st.text_area("🎨 Colab SDXL コンセプトビジュアル用プロンプト（自動生成）", value=sdxl_prompt, height=90)
+        st.text_area("🎨 Colab SDXL コンセプトビジュアル用プロンプト（Phase 5 拡張予定）", value=sdxl_prompt, height=85)
 
     with right:
         st.subheader("3. 操作ガイド Q&A ボット")
-        guide_q = st.text_input("使い方を質問する", placeholder="例: ベイズA/Bテストとは？ / PuLPの役割は？")
+        guide_q = st.text_input("使い方を質問する", placeholder="例: PDF出力の方法は？ / ベイズA/Bテストとは？")
         if guide_q.strip():
             st.info(answer_guide_bot(guide_q))
         else:
-            st.caption("キーワード例: `UMAP` / `PuLP` / `A/Bテスト` / `レポート`")
+            st.caption("キーワード例: `UMAP` / `PuLP` / `A/Bテスト` / `PDF` / `PNG`")

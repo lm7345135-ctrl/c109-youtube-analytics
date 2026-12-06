@@ -10,7 +10,12 @@ import streamlit as st
 
 from ab_testing_report import render_ab_report_tab
 from optimizers import recommend_islands_bayesian, solve_portfolio_ga, solve_portfolio_pulp
-from persona_ai import answer_as_persona, explain_multilingual_context
+from persona_ai import (
+    MULTILINGUAL_PRESETS,
+    analyze_multilingual_comment,
+    answer_as_persona,
+    explain_multilingual_context,
+)
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 APP_DIR = Path(__file__).resolve().parent
@@ -24,8 +29,39 @@ st.set_page_config(
 )
 
 
+def _has_google_oauth_config() -> bool:
+    """Streamlit Secrets に [auth.google] 設定が存在するか確認"""
+    try:
+        auth_cfg = st.secrets.get("auth", {})
+        if isinstance(auth_cfg, dict) or hasattr(auth_cfg, "get"):
+            google_cfg = auth_cfg.get("google", {})
+            return bool(google_cfg.get("client_id")) and bool(google_cfg.get("client_secret"))
+    except Exception:
+        return False
+    return False
+
+
 def check_access_gate() -> bool:
-    """Streamlit Secrets に APP_PASSWORD が設定されている場合のみ認証ゲートを有効化"""
+    """
+    2段階セキュア認証ゲート:
+    1. Secrets に [auth.google] がある場合 → Streamlit 標準 OIDC (st.login("google"))
+    2. Secrets / 環境変数に APP_PASSWORD がある場合 → パスワード認証ゲート
+    3. いずれも未設定の場合 → ポートフォリオ公開モードでそのまま許可
+    """
+    if _has_google_oauth_config() and hasattr(st, "login") and hasattr(st, "user"):
+        is_logged_in = getattr(st.user, "is_logged_in", False)
+        if not is_logged_in:
+            st.title("🔒 C109 Analytics Studio - Google OAuth 認証")
+            st.info("権限管理されたダッシュボードです。Google アカウントでログインしてください。")
+            if st.button("Google アカウントでログイン", type="primary"):
+                st.login("google")
+            return False
+        user_email = getattr(st.user, "email", "authenticated-user")
+        st.sidebar.caption(f"👤 Google ログイン中: `{user_email}`")
+        if st.sidebar.button("ログアウト"):
+            st.logout()
+        return True
+
     expected = None
     try:
         expected = st.secrets.get("APP_PASSWORD")
@@ -73,7 +109,7 @@ def _normalize_cluster_df(df: pd.DataFrame) -> pd.DataFrame:
 
 @st.cache_data(ttl=300)
 def load_cluster_dataset() -> tuple[pd.DataFrame, str, bool]:
-    """Step 3 の実データ CSV（リポジトリ内 / 出力フォルダ / 外部URL）を優先読込し、未配置時のみフォールバック"""
+    """Step 3 の実データ CSV（リポジトリ内 / 出力フォルダ / 外部URL）を優先読込"""
     candidates = [
         APP_DIR / "data" / "clustered_comments.csv",
         OUTPUTS_DIR / "nlp" / "clustered_comments.csv",
@@ -212,7 +248,7 @@ def render_island_tab(df: pd.DataFrame, source_note: str, is_real: bool) -> None
         color=color_col,
         size=np.clip(filtered["like_count"] + 5, 5, 250),
         hover_data=["like_count", "reply_count", "sentiment", "text"],
-        title="コメントの島（UMAP 2次元マップ × いいね数バブル）",
+        title="コメントの島（UMAP / 2次元マップ × いいね数バブル）",
         height=520,
     )
     fig.update_layout(legend_title_text="クラスター")
@@ -230,7 +266,6 @@ def render_island_tab(df: pd.DataFrame, source_note: str, is_real: bool) -> None
 def render_kpi_journey_tab(df: pd.DataFrame) -> None:
     st.subheader("KPIツリー分解：エンゲージメント総量モデル")
     total_likes = int(df["like_count"].sum()) if len(df) else 0
-    # 実測コメント数・いいね総数ベースで分解（インプレッションは視聴率モデルからの推定値であることを明示）
     est_impressions = max(10000, len(df) * 150 + total_likes * 5)
     comment_rate = len(df) / est_impressions
     positive_rate = float((df["sentiment"] >= 0.7).mean()) if len(df) else 0.0
@@ -244,7 +279,6 @@ def render_kpi_journey_tab(df: pd.DataFrame) -> None:
     k4.metric("返信連鎖率（実測・2件+）", f"{reply_chain_rate * 100:.1f}%")
     k5.metric("総合エンゲージメント指数", f"{engagement_score:.1f}")
 
-    # 実データのいいね・返信・感情分布から動的にファネルとセグメントを算出
     active_repliers = int((df["reply_count"] >= 1).sum())
     core_fans = int(((df["like_count"] >= df["like_count"].median()) & (df["sentiment"] >= 0.7)).sum()) if len(df) else 0
     churn_risk = int((df["sentiment"] < 0.6).sum())
@@ -413,13 +447,20 @@ def render_opt_persona_tab(df: pd.DataFrame) -> None:
             st.rerun()
 
     with right:
-        st.subheader("4. 多言語・文化文脈ナビゲーション")
+        st.subheader("4. 多言語・文化文脈ナビゲーション AI")
+        preset_key = st.selectbox("海外コメント即時テスト（プリセット選択）", list(MULTILINGUAL_PRESETS.keys()))
+        custom_intl = st.text_area("解析対象コメント（英語・韓国語・繁体字など自由入力可）", value=MULTILINGUAL_PRESETS[preset_key], height=75)
+        if custom_intl.strip():
+            analyzed = analyze_multilingual_comment(custom_intl)
+            st.info(f"**判定言語:** {analyzed['lang_label']}（`{analyzed['mode']}`）\n\n🌏 **文化文脈解説:** {analyzed['cultural_note']}")
+
+        st.caption("データセット内の検出コメント:")
         notes = explain_multilingual_context(df)
         if not notes:
-            st.info("海外コメントが検出されませんでした。")
+            st.caption("（現在の実データ211件は日本語が中心です。上の即時テスト欄で英語・韓国語・繁体字の解析を検証できます）")
         for item in notes:
-            st.markdown(f"**[{item['comment_id']}]** 👍 {item['like_count']} — *{item['original_text']}*")
-            st.caption(f"🌏 文脈解説: {item['cultural_note']}")
+            st.markdown(f"**[{item['comment_id']}]** ({item['lang_label']}) 👍 {item['like_count']} — *{item['original_text'][:80]}*")
+            st.caption(f"🌏 {item['cultural_note']}")
 
 
 def main() -> None:
