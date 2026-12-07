@@ -335,19 +335,19 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
 
 def answer_guide_bot(query: str) -> str:
     q = query.lower()
-    if "島" in q or "umap" in q or "クラスター" in q or "散布図" in q or "軸" in q:
-        return "メイン画面では『話題の近さマップ（左右・上下の話題軸名つき）』と『反応マップ（いいね×返信）』を切替できます。上位コメント表の行をクリックすると返信上位3件が表示されます。"
+    if "島" in q or "umap" in q or "クラスター" in q or "散布図" in q or "軸" in q or "時系列" in q:
+        return "メイン画面では『話題の近さマップ（文章調の縦横軸つき）』『反応マップ（いいね×返信）』『時系列トレンド』を切替できます。上位コメント表の行をクリックすると返信上位3件が表示されます。"
     if "pulp" in q or "遺伝" in q or "最適" in q or "代表" in q or "記憶" in q:
-        return "パネル1「企画用ベスト引用コメント集」では PuLP（厳密・網羅重視）と GA（高速・多様性重視）を切り替えられ、「👍 好みに記憶」で閲覧セッション中の設定を保持できます。"
+        return "パネル2「企画用ベスト引用コメント集」では PuLP と GA を切り替えられ、「👍 好みに記憶」を押すと次回以降もそのバランスがデフォルトとして自動適用されます。"
     if "学習" in q or "ucb" in q or "ブースト" in q:
-        return "パネル2で「👍 有用として学習」を押すと、その島と似た特徴の島やコメントに類似ブーストがかかります。全体ON/OFFや島ごとの個別除外で『学習あり vs なし』をいつでも比較できます。"
+        return "パネル3で「👍 有用として学習」を押すと、その島と似た特徴の島やコメントに『好み一致ボーナス』が加わります。全体ON/OFFや島ごとの個別除外で『学習あり vs なし』を比較できます。"
     if "a/b" in q or "ab" in q or "ベイズ" in q or "要約" in q or "p値" in q:
-        return "パネル3「AI要約モデルの選考」で採用回数が多いモデルが、自動でメイン表の『✨ AI要約』列に反映されます。確証度（p値）が0.05未満になると本番切替のGOサインが出ます。"
+        return "パネル1「AI要約モデルの選考」で採用回数が多いモデルが、自動でメイン表の『✨ AI要約』列に反映されます。確証度（p値）が0.05未満になると本番切替のGOサインが出ます。"
     if "ペルソナ" in q or "多言語" in q or "海外" in q:
         return "左サイドバーに「💬 ファンペルソナ AI」と「🌏 多言語・文化文脈ナビ」を常設しています。分析画面を見ながらいつでも仮想インタビューや海外スラング解説が使えます。"
     if "レポート" in q or "pdf" in q or "png" in q or "保存" in q or "出力" in q:
         return "左サイドバーの「📥 分析結果の出力・保存」で生成ボタンを押すと、現在の分析状態を Markdown・日本語 PDF・高解像度 PNG（300 DPI）で保存できます。"
-    return "知りたい機能名（例: `2軸の意味` / `学習` / `p値とは` / `ペルソナ` / `PDF`）を入力してください（APIトークン消費ゼロ）。"
+    return "知りたい機能名（例: `2軸の意味` / `時系列` / `学習` / `p値とは` / `PDF`）を入力してください（APIトークン消費ゼロ）。"
 
 
 def _set_qa_quick_query(q_text: str) -> None:
@@ -380,6 +380,7 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
             key="sidebar_export_sections",
             on_change=_set_sidebar_panel,
             args=("export",),
+            help="出力するMarkdownレポートにどの分析結果を含めるかを選べます。",
         )
         portfolio_df = st.session_state.get("latest_pulp_selected")
         report_md = generate_markdown_report(
@@ -395,6 +396,7 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
             mime="text/markdown",
             width="stretch",
             key="sb_dl_md",
+            help="現在の分析結果をメモアプリやGitHubでそのまま使えるMarkdown形式で保存します。",
         )
 
         if st.button(
@@ -404,6 +406,7 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
             width="stretch",
             on_click=_set_sidebar_panel,
             args=("export",),
+            help="ボタンを押した時点のグラフと集計結果から、印刷用PDFと高画質画像（300DPI）を作成します。",
         ):
             with st.spinner("PDF ＆ 高解像度 PNG (300DPI) を生成中..."):
                 st.session_state["cached_pdf_bytes"] = generate_pdf_report(df, stats)
@@ -449,17 +452,18 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
 
         guide_q = st.text_input(
             "または自由に質問を入力",
-            placeholder="例: PDF保存 / ペルソナAI",
+            placeholder="例: 時系列 / PDF保存 / ペルソナAI",
             key="sb_guide_input",
             on_change=_set_sidebar_panel,
             args=("qa",),
+            help="画面の用語や使い方を日本語で質問すると、無料で即座にガイドを表示します。",
         )
         if guide_q.strip():
             st.info(answer_guide_bot(guide_q))
 
 
 def render_ab_inline_section(df: pd.DataFrame) -> None:
-    """パネル③：メイン表の『✨ AI要約』列に採用するモデルを選考するブラインド A/B テスト"""
+    """パネル①：メイン表の『✨ AI要約』列に採用するモデルを選考するブラインド A/B テスト"""
     _init_ab_state()
     service_url = st.session_state.get("cloud_run_url", "")
     id_token = st.session_state.get("cloud_run_token", "")
@@ -482,10 +486,17 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
             index=default_idx,
             key="ab_topic_select",
             on_change=_set_main_panel_ab,
+            help="どの話題の島について、2つのAIの要約文を読み比べるかを選びます。",
         )
     with rst_col:
         st.write("")
-        if st.button("🔄 採用履歴リセット", key="btn_reset_ab", width="stretch", on_click=_set_main_panel_ab):
+        if st.button(
+            "🔄 採用履歴リセット",
+            key="btn_reset_ab",
+            width="stretch",
+            on_click=_set_main_panel_ab,
+            help="これまでの採用回数を0回に戻して、最初から公平に比較し直します。",
+        ):
             st.session_state["ab_logs"] = []
             st.rerun()
 
@@ -494,10 +505,24 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
     c_left, c_right = st.columns(2)
     with c_left:
         st.info(f"**モデル X の要約**\n\n{pair[arm_left]}")
-        vote_left = st.button("モデル X の要約を採用", key="vote_left", type="primary", width="stretch", on_click=_set_main_panel_ab)
+        vote_left = st.button(
+            "モデル X の要約を採用",
+            key="vote_left",
+            type="primary",
+            width="stretch",
+            on_click=_set_main_panel_ab,
+            help="左側の要約の方が正確で分かりやすいと感じたときに押します。押した後にどちらのAIだったか正体が明かされます。",
+        )
     with c_right:
         st.info(f"**モデル Y の要約**\n\n{pair[arm_right]}")
-        vote_right = st.button("モデル Y の要約を採用", key="vote_right", type="primary", width="stretch", on_click=_set_main_panel_ab)
+        vote_right = st.button(
+            "モデル Y の要約を採用",
+            key="vote_right",
+            type="primary",
+            width="stretch",
+            on_click=_set_main_panel_ab,
+            help="右側の要約の方が正確で分かりやすいと感じたときに押します。押した後にどちらのAIだったか正体が明かされます。",
+        )
 
     if vote_left or vote_right:
         winner = arm_left if vote_left else arm_right
@@ -518,9 +543,21 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
 
     stats = compute_ab_statistics(st.session_state["ab_logs"])
     m1, m2, m3 = st.columns([1, 1, 2])
-    m1.metric("QLoRA (独自AI) 採用回数", f"{stats['qlora_wins']} 回")
-    m2.metric("Gemini (商用AI) 採用回数", f"{stats['gemini_wins']} 回")
-    m3.metric("実力差の判定", stats["verdict_ja"])
+    m1.metric(
+        "QLoRA (独自AI) 採用回数",
+        f"{stats['qlora_wins']} 回",
+        help="独自に学習させた軽量AI（QLoRA）の要約が「良い」と選ばれた累計回数です。",
+    )
+    m2.metric(
+        "Gemini (商用AI) 採用回数",
+        f"{stats['gemini_wins']} 回",
+        help="商用の汎用AI（Gemini）の要約が「良い」と選ばれた累計回数です。",
+    )
+    m3.metric(
+        "実力差の判定",
+        stats["verdict_ja"],
+        help="現在の採用履歴から見て、片方のAIを標準に切り替えて良いかどうかの結論です。",
+    )
 
     with st.expander("🚦 AI切替のGO / 待機サイン（リード率 ＆ 統計的確証度）を見る", expanded=False):
         st.info(f"**🚦 運用おすすめアクション:** {stats['action_guide']}")
@@ -530,23 +567,31 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
             st.metric(
                 "① 現時点のリード率（ベイズ優勢度）",
                 f"QLoRA {stats['prob_qlora_better']}% vs Gemini {stats['prob_gemini_better']}%",
-                help="今の時点でどちらが優勢かを示すスコア差メーターです。",
+                help="今の採用結果だけを見たときに『どちらのAIの方が本当に優秀そうか』をパーセントで示した勢いメーターです。",
+            )
+            st.caption(
+                "💬 **例えるなら：** 「今のところ 7 対 3 で A 案の方が人気だね！」という**現時点の勝ち負けの勢い**です。"
+                "まだ回数が少ない段階でも、どちらがリードしているか直感的に見られます。"
             )
         with s2:
             if stats["small_sample_warning"]:
                 st.metric(
                     "② まぐれじゃない確証度（厳密二項検定 p値）",
                     f"p = {stats['binom_p_value']}",
-                    help="採用10回未満のため厳密二項検定を主表示しています。0.05未満で『偶然ではない（GOサイン）』です。",
+                    help="採用10回未満のときに使う正確なブレーキ指標です。0.05未満になったら『偶然の偏りではなく本物の実力差だ』と判断できます。",
                 )
                 st.caption(f"（参考：カイ二乗適合度 p値 = {stats['chi2_p_value']}）")
             else:
                 st.metric(
                     "② まぐれじゃない確証度（カイ二乗適合度 p値）",
                     f"p = {stats['chi2_p_value']}",
-                    help="採用10回以上のためカイ二乗適合度検定を主表示しています。0.05未満で『偶然ではない（GOサイン）』です。",
+                    help="採用10回以上のときに使う統計指標です。0.05未満になったら『偶然の偏りではなく本物の実力差だ』と判断できます。",
                 )
                 st.caption(f"（参考：厳密二項検定 p値 = {stats['binom_p_value']}）")
+            st.caption(
+                "💬 **例えるなら：** 「3回じゃんけんして2回勝っただけなら偶然かも？ でも10回やって8回勝ったら実力だね！」を見極める**誤判定ブレーキ**です。"
+                "**0.05 未満**になったら『もうまぐれじゃないから本番AIを切り替えて OK！』の GO サインになります。"
+            )
 
         top_label = df["cluster_label"].mode().iloc[0] if "cluster_label" in df.columns and len(df) else "ライブ演出"
         sdxl_prompt = (

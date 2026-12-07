@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from collections import Counter
 from typing import Any
@@ -40,13 +41,18 @@ POLARITY_JA_MAP = {
     "neutral": "いずれでもない（中立）",
 }
 
+DATETIME_CANDIDATE_COLS = (
+    "published_at",
+    "created_at",
+    "comment_date",
+    "posted_at",
+    "timestamp",
+    "date",
+)
+
 
 def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
-    """
-    文脈精査型ポジネガ診断（否定反転・逆接・強意語・SNSスラング対応）。
-    4分類: positive / negative / both（混在） / neutral（いずれでもない）
-    および pos_score (0〜1), neg_score (0〜1), pos_neg_ratio を返す。
-    """
+    """文脈精査型ポジネガ診断（否定反転・逆接・強意語・SNSスラング対応）"""
     s = str(text).strip()
     if not s:
         return {
@@ -165,10 +171,7 @@ def apply_keyword_island_labels(
     global_keywords: list[str] | None = None,
     per_cluster_keywords: dict[int, list[str]] | None = None,
 ) -> pd.DataFrame:
-    """
-    入力キーワードがある場合は「島X: KW1・KW2・KW3」形式で優先表示し、
-    未入力の場合はそのクラスターの頻出単語を島ラベルに反映する。
-    """
+    """入力キーワードがある場合は「島X: KW1・KW2・KW3」形式で優先表示し、未入力時は頻出語を表示"""
     out = df.copy()
     if len(out) == 0 or "cluster" not in out.columns:
         return out
@@ -198,29 +201,86 @@ def apply_keyword_island_labels(
     return out
 
 
+def _summarize_axis_pole_sentence(sub_df: pd.DataFrame, fallback_topic: str) -> str:
+    """散布図の端にあるコメント群から、10〜18字程度の自然な日本語フレーズを生成"""
+    if len(sub_df) == 0:
+        return f"{fallback_topic}に関する声"
+
+    kws = extract_stage_keywords(sub_df["text"].astype(str).tolist(), top_n=2)
+    kw_phrase = "や".join(kws) if len(kws) >= 2 else (kws[0] if kws else fallback_topic)
+
+    pos_rate = float((sub_df["polarity"] == "positive").mean()) if "polarity" in sub_df.columns else 0.5
+    neg_rate = float((sub_df["polarity"] == "negative").mean()) if "polarity" in sub_df.columns else 0.0
+    both_rate = float((sub_df["polarity"] == "both").mean()) if "polarity" in sub_df.columns else 0.0
+
+    if neg_rate >= 0.30 or both_rate >= 0.25:
+        return f"{kw_phrase}への不満や改善議論"
+    if pos_rate >= 0.45:
+        return f"{kw_phrase}を称賛・感動する声"
+    return f"{kw_phrase}について語る声"
+
+
+def _try_gemini_axis_phrase(left_samples: list[str], right_samples: list[str]) -> tuple[str, str] | None:
+    """GEMINI_API_KEY が設定されている場合のみ、両端の代表コメントから短い文章調ラベルを生成"""
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return None
+    try:
+        from google import genai  # type: ignore
+
+        client = genai.Client(api_key=api_key)
+        prompt = (
+            "以下のSNSコメント群Aと群Bの違いが一目で分かるように、それぞれ12〜18文字の自然な日本語フレーズ（体言止め）で要約してください。\n"
+            "出力は必ずJSON形式 {\"a\": \"...\", \"b\": \"...\"} のみにしてください。\n"
+            f"群A: {left_samples[:3]}\n"
+            f"群B: {right_samples[:3]}"
+        )
+        resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+        raw = str(getattr(resp, "text", "")).strip()
+        m = re.search(r"\{.*\}", raw, re.DOTALL)
+        if m:
+            obj = json.loads(m.group(0))
+            a_txt = str(obj.get("a", "")).strip()[:22]
+            b_txt = str(obj.get("b", "")).strip()[:22]
+            if a_txt and b_txt:
+                return a_txt, b_txt
+    except Exception:
+        return None
+    return None
+
+
 def describe_umap_axes(df: pd.DataFrame) -> tuple[str, str]:
     """
-    UMAP 散布図の横軸（左端 vs 右端）・縦軸（下端 vs 上端）に属するコメント群から
-    頻出ワードを抽出し、具体的な話題名付きの軸ラベルを生成する。
+    UMAP 散布図の横軸・縦軸について、両端のコメント群の特徴から
+    初心者でもイメージしやすい文章調の軸ラベル（各方向15〜20字前後）を生成する。
     """
     if len(df) < 4 or not {"umap_x", "umap_y", "text"}.issubset(df.columns):
         return (
-            "横軸（話題の違いが最も大きい方向）",
-            "縦軸（次に話題の違いが大きい方向）",
+            "横軸（左：主な感想や反応 ⇔ 右：別の視点からの議論）",
+            "縦軸（下：ライトな短文反応 ⇔ 上：具体的な考察や感想）",
         )
 
     q25_x, q75_x = df["umap_x"].quantile(0.25), df["umap_x"].quantile(0.75)
-    left_kws = extract_stage_keywords(df[df["umap_x"] <= q25_x]["text"].tolist(), top_n=2)
-    right_kws = extract_stage_keywords(df[df["umap_x"] >= q75_x]["text"].tolist(), top_n=2)
+    left_df = df[df["umap_x"] <= q25_x]
+    right_df = df[df["umap_x"] >= q75_x]
 
     q25_y, q75_y = df["umap_y"].quantile(0.25), df["umap_y"].quantile(0.75)
-    bot_kws = extract_stage_keywords(df[df["umap_y"] <= q25_y]["text"].tolist(), top_n=2)
-    top_kws = extract_stage_keywords(df[df["umap_y"] >= q75_y]["text"].tolist(), top_n=2)
+    bot_df = df[df["umap_y"] <= q25_y]
+    top_df = df[df["umap_y"] >= q75_y]
 
-    x_left = "・".join(left_kws) if left_kws else "話題A"
-    x_right = "・".join(right_kws) if right_kws else "話題B"
-    y_bot = "・".join(bot_kws) if bot_kws else "話題C"
-    y_top = "・".join(top_kws) if top_kws else "話題D"
+    ai_x = _try_gemini_axis_phrase(left_df["text"].astype(str).tolist(), right_df["text"].astype(str).tolist())
+    if ai_x:
+        x_left, x_right = ai_x
+    else:
+        x_left = _summarize_axis_pole_sentence(left_df, "演出や感想")
+        x_right = _summarize_axis_pole_sentence(right_df, "別の話題")
+
+    ai_y = _try_gemini_axis_phrase(bot_df["text"].astype(str).tolist(), top_df["text"].astype(str).tolist())
+    if ai_y:
+        y_bot, y_top = ai_y
+    else:
+        y_bot = _summarize_axis_pole_sentence(bot_df, "日常的な反応")
+        y_top = _summarize_axis_pole_sentence(top_df, "具体的な考察")
 
     return (
         f"横軸（左：{x_left} ⇔ 右：{x_right}）",
@@ -228,15 +288,80 @@ def describe_umap_axes(df: pd.DataFrame) -> tuple[str, str]:
     )
 
 
+def extract_datetime_series(df: pd.DataFrame) -> tuple[pd.Series | None, str | None]:
+    """DataFrame から有効な日時列（BigQuery / YouTube / X の投稿日時）を自動検出して datetime Series を返す"""
+    if len(df) == 0:
+        return None, None
+    for col in DATETIME_CANDIDATE_COLS:
+        if col in df.columns:
+            parsed = pd.to_datetime(df[col], errors="coerce", utc=True)
+            if parsed.notna().sum() >= 1:
+                try:
+                    parsed = parsed.dt.tz_convert("Asia/Tokyo").dt.tz_localize(None)
+                except Exception:
+                    parsed = parsed.dt.tz_localize(None)
+                return parsed, col
+    return None, None
+
+
+def build_timeseries_summary(df: pd.DataFrame, forecast_days: int = 3) -> pd.DataFrame:
+    """
+    日別の投稿数・いいね合計・平均好意度（%）と、簡易トレンド予測（実績＋先3日）を算出する。
+    """
+    dt_series, _ = extract_datetime_series(df)
+    if dt_series is None:
+        return pd.DataFrame()
+
+    work = df.copy()
+    work["_dt"] = dt_series
+    work = work[work["_dt"].notna()].copy()
+    if len(work) == 0:
+        return pd.DataFrame()
+
+    work["日付"] = work["_dt"].dt.floor("D")
+    daily = (
+        work.groupby("日付")
+        .agg(
+            投稿数=("text", "count"),
+            いいね合計=("like_count", "sum"),
+            平均好意度=("sentiment", "mean"),
+        )
+        .reset_index()
+        .sort_values("日付")
+    )
+    daily["平均好意度(%)"] = (daily["平均好意度"].fillna(0.5) * 100.0).round(1)
+    daily["区分"] = "実績"
+
+    # 3日以上のデータがあれば線形トレンド予測を付与（Prophet代替の軽量・無料予測）
+    if len(daily) >= 3 and forecast_days > 0:
+        x = np.arange(len(daily), dtype=float)
+        y = daily["投稿数"].to_numpy(dtype=float)
+        slope, intercept = np.polyfit(x, y, 1)
+        last_date = daily["日付"].max()
+        pred_rows = []
+        for step in range(1, forecast_days + 1):
+            pred_val = max(0.0, float(intercept + slope * (len(daily) - 1 + step)))
+            pred_rows.append(
+                {
+                    "日付": last_date + pd.Timedelta(days=step),
+                    "投稿数": round(pred_val, 1),
+                    "いいね合計": np.nan,
+                    "平均好意度": np.nan,
+                    "平均好意度(%)": np.nan,
+                    "区分": "トレンド予測",
+                }
+            )
+        daily = pd.concat([daily, pd.DataFrame(pred_rows)], ignore_index=True)
+
+    return daily
+
+
 def recluster_with_constraints(
     df: pd.DataFrame,
     n_clusters: int = 5,
     min_similarity: float = 0.05,
 ) -> pd.DataFrame:
-    """
-    事前条件で絞り込まれたデータに対し、クラスター数と文脈類似度（コサイン類似度閾値）を
-    一律適用して動的再クラスタリング＆2次元座標投影を行う。
-    """
+    """事前条件で絞り込まれたデータに対し、クラスター数とコサイン類似度閾値を一律適用して動的再クラスタリング"""
     out = df.copy().reset_index(drop=True)
     n = len(out)
     if n == 0:
@@ -284,11 +409,7 @@ def recluster_with_constraints(
 
 
 def select_top_comments_balanced(df: pd.DataFrame, top_n: int = 15) -> pd.DataFrame:
-    """
-    上位エンゲージメントコメント抽出において、
-    表示中の各クラスター（島）から最低1件以上を必ず含めたうえで、
-    残り枠を全体のいいね数上位で補完して返す。
-    """
+    """上位エンゲージメントコメント抽出において、各クラスター（島）から最低1件以上を必ず含めて返す"""
     if len(df) == 0:
         return df.copy()
     if "cluster" not in df.columns:
@@ -328,11 +449,7 @@ def parse_top_replies(raw_replies: Any, max_n: int = 3) -> list[dict[str, Any]]:
 
 
 def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    単発コメントデータから誠実に定量算出できる多面的な特徴量
-    （文字数・感嘆符/絵文字・タイムスタンプ・返信数・文脈極性）に基づき、
-    投稿スタイルを客観分類する。
-    """
+    """文字数・感嘆符/絵文字・タイムスタンプ・返信数・文脈極性に基づき投稿スタイルを客観分類"""
     out = df.copy()
     if len(out) == 0:
         out["posting_style"] = []

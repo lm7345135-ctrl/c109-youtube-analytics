@@ -365,3 +365,32 @@ def test_ucb_learning_similarity_boost_and_toggles():
 
     boost_s = compute_learning_comment_boost(df, island_feedback=fb, apply_learning=True, active_feedback_clusters=[0])
     assert float(boost_s.iloc[2]) > float(boost_s.iloc[4])
+
+def test_phase_j_sentence_axes_timeseries_and_pref_persistence(tmp_path):
+    """文章調UMAP軸・時系列トレンド予測・ユーザー好み設定のJSON永続化が正常動作すること"""
+    pytest.importorskip("streamlit")
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+    import app
+    from nlp_analysis import build_timeseries_summary, describe_umap_axes
+
+    sample_df = app.build_sample_dataset_with_replies()
+    ts = build_timeseries_summary(sample_df, forecast_days=3)
+    assert len(ts) >= 4
+    assert "トレンド予測" in set(ts["区分"].tolist())
+
+    # 20字前後の文章調になっていること
+    sample_df["umap_x"] = list(range(len(sample_df)))
+    sample_df["umap_y"] = list(range(len(sample_df)))
+    x_lbl, y_lbl = describe_umap_axes(sample_df)
+    assert "声" in x_lbl or "議論" in x_lbl
+    assert "⇔" in y_lbl
+
+    # 好み設定の保存・読込
+    pref_file = tmp_path / "user_prefs.json"
+    saved = {"max_items": 8, "max_tokens": 480, "div_bonus": 6.5, "min_one": True, "solver": "GA", "saved_count": 2}
+    assert app.save_user_portfolio_pref(saved, path=pref_file) is True
+    loaded = app.load_user_portfolio_pref(path=pref_file)
+    assert loaded["solver"] == "GA"
+    assert loaded["max_tokens"] == 480
+    assert loaded["saved_count"] == 2

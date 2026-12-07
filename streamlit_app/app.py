@@ -1,3 +1,4 @@
+import datetime
 import html
 import json
 import os
@@ -22,9 +23,11 @@ from data_sources import (
 )
 from nlp_analysis import (
     apply_keyword_island_labels,
+    build_timeseries_summary,
     classify_posting_styles,
     describe_umap_axes,
     enrich_sentiment_columns,
+    extract_datetime_series,
     extract_stage_keywords,
     parse_top_replies,
     recluster_with_constraints,
@@ -47,6 +50,7 @@ from persona_ai import (
 ROOT_DIR = Path(__file__).resolve().parents[1]
 APP_DIR = Path(__file__).resolve().parent
 OUTPUTS_DIR = ROOT_DIR / "data" / "outputs"
+USER_PREFS_PATH = APP_DIR / "data" / "user_prefs.json"
 
 ISLAND_PALETTE = [
     "#E63946",  # 鮮やかな赤
@@ -72,6 +76,36 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+
+def load_user_portfolio_pref(default_items: int = 6, path: Path = USER_PREFS_PATH) -> dict:
+    """保存済みのユーザー選出バランス設定を JSON から読み込み、次回起動時のデフォルト値として適用"""
+    defaults = {
+        "max_items": max(6, int(default_items)),
+        "max_tokens": 360,
+        "div_bonus": 4.0,
+        "min_one": True,
+        "solver": "PuLP",
+        "saved_count": 0,
+    }
+    try:
+        if path.exists():
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                defaults.update(loaded)
+    except Exception:
+        pass
+    return defaults
+
+
+def save_user_portfolio_pref(pref: dict, path: Path = USER_PREFS_PATH) -> bool:
+    """ユーザーが記憶した選出バランス設定を JSON へ永続化"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(pref, ensure_ascii=False, indent=2), encoding="utf-8")
+        return True
+    except Exception:
+        return False
 
 
 def _has_google_oauth_config() -> bool:
@@ -149,11 +183,13 @@ def _normalize_cluster_df(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_sample_dataset_with_replies() -> pd.DataFrame:
-    """初見ユーザー向けに「返信上位3件」と「実スレッド会話フロー」を即体験できるサンプルデータ"""
+    """初見ユーザー向けに「返信上位3件」「実スレッド」「時系列期間フィルタ＆推移」を即体験できるサンプルデータ"""
     rng = np.random.default_rng(7)
+    base_day = datetime.date(2026, 11, 25)
     records = [
         {
             "comment_id": "DEMO_001",
+            "published_at": f"{base_day + datetime.timedelta(days=0)}T12:15:00+09:00",
             "text": "デアリングタクトの三冠演出、終盤のBGM切り替わりで完全に鳥肌が立った！",
             "like_count": 1240,
             "reply_count": 4,
@@ -169,6 +205,7 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
         },
         {
             "comment_id": "DEMO_002",
+            "published_at": f"{base_day + datetime.timedelta(days=2)}T19:40:00+09:00",
             "text": "ストーリーと演出は過去最高に感動したけど、ガチャの課金圧がきつくて天井前提なのは正直つらい",
             "like_count": 860,
             "reply_count": 3,
@@ -183,6 +220,7 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
         },
         {
             "comment_id": "DEMO_003",
+            "published_at": f"{base_day + datetime.timedelta(days=4)}T21:10:00+09:00",
             "text": "ヴィルシーナの勝負服デザイン、和洋折衷の色使いが雅で美しすぎる。細部の小物までこだわりを感じる",
             "like_count": 720,
             "reply_count": 3,
@@ -197,6 +235,7 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
         },
         {
             "comment_id": "DEMO_004",
+            "published_at": f"{base_day + datetime.timedelta(days=6)}T18:05:00+09:00",
             "text": "7thイベントのライブ照明とカメラワーク、会場の一体感が映像越しでも伝わってきて最高だった！",
             "like_count": 640,
             "reply_count": 2,
@@ -210,6 +249,7 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
         },
         {
             "comment_id": "DEMO_005",
+            "published_at": f"{base_day + datetime.timedelta(days=8)}T23:20:00+09:00",
             "text": "The choreography and lighting sync honestly gave me chills, next level stage production!",
             "like_count": 510,
             "reply_count": 2,
@@ -235,9 +275,11 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
         "今回のイベントは神回、次回も期待してる",
     ]
     for idx, txt in enumerate(extra_texts, start=6):
+        day_offset = int((idx - 5) % 10)
         records.append(
             {
                 "comment_id": f"DEMO_{idx:03d}",
+                "published_at": f"{base_day + datetime.timedelta(days=day_offset)}T20:00:00+09:00",
                 "text": txt,
                 "like_count": int(rng.integers(20, 420)),
                 "reply_count": int(rng.integers(0, 2)),
@@ -357,7 +399,6 @@ def _get_learning_controls() -> tuple[dict[int, dict[str, float]], bool, list[in
     fb: dict[int, dict[str, float]] = st.session_state["island_feedback"]
     if "active_learning_cids" not in st.session_state:
         st.session_state["active_learning_cids"] = list(fb.keys())
-    # 存在しないIDを除外
     valid_active = [int(c) for c in st.session_state["active_learning_cids"] if int(c) in fb]
     return fb, bool(st.session_state["apply_learning_effect"]), valid_active
 
@@ -383,20 +424,6 @@ def _clear_island_keywords() -> None:
     st.session_state["active_main_panel"] = "island_kw"
 
 
-def _reset_all_conditions() -> None:
-    _clear_global_keywords()
-    for k in list(st.session_state.keys()):
-        if k.startswith("ikw_"):
-            st.session_state[k] = ""
-    st.session_state["cluster_params"] = {
-        "min_likes": 0,
-        "min_replies": 0,
-        "n_clusters": 5,
-        "min_sim": 0.05,
-    }
-    st.session_state["exclude_noise_island"] = False
-
-
 def _sync_intl_preset() -> None:
     preset = st.session_state.get("sb_intl_preset")
     if preset in MULTILINGUAL_PRESETS:
@@ -414,6 +441,7 @@ def _reset_learning_history() -> None:
     st.session_state["active_learning_cids"] = []
     st.session_state["active_main_panel"] = "discover"
 
+
 def _enable_learning_panel() -> None:
     st.session_state["apply_learning_effect"] = True
     st.session_state["active_main_panel"] = "discover"
@@ -421,7 +449,12 @@ def _enable_learning_panel() -> None:
 
 def render_fast_path_sidebar() -> None:
     st.sidebar.header("⚡ データ取得・ソース切替")
-    selected_mode = st.sidebar.selectbox("分析対象ソース（4種切替）", SOURCE_MODES, key="source_mode_select")
+    selected_mode = st.sidebar.selectbox(
+        "分析対象ソース（4種切替）",
+        SOURCE_MODES,
+        key="source_mode_select",
+        help="YouTubeのチャンネルや検索結果、またはX（旧Twitter）の抽出ファイルから分析対象を選べます。",
+    )
     st.sidebar.caption(f"ℹ️ {SOURCE_GUIDE_TEXT[selected_mode]}")
 
     default_url = os.getenv(
@@ -463,7 +496,12 @@ def render_fast_path_sidebar() -> None:
 
     if selected_mode.startswith("YouTube"):
         placeholder = "https://www.youtube.com/@..." if "チャンネル" in selected_mode else "例: ウマ娘 ライブ 演出"
-        target_input = st.sidebar.text_input("対象URL または 検索キーワード", placeholder=placeholder, key="yt_target_input")
+        target_input = st.sidebar.text_input(
+            "対象URL または 検索キーワード",
+            placeholder=placeholder,
+            key="yt_target_input",
+            help="調べたいYouTubeチャンネルのURL、または検索したいキーワードを入力します。",
+        )
         has_target = bool(target_input.strip())
         has_yt_key = bool(yt_api_key.strip())
 
@@ -474,14 +512,14 @@ def render_fast_path_sidebar() -> None:
                 type="primary",
                 width="stretch",
                 disabled=not has_target,
-                help="対象URLまたはキーワードを入力すると押せます",
+                help="入力したURLまたはキーワードをクラウド上の即時解析APIへ送信して取得します。",
             )
         with col_b:
             run_direct = st.button(
                 "API 直接取得",
                 width="stretch",
                 disabled=not (has_target and has_yt_key),
-                help="対象入力＋高度な接続設定に YouTube API キーがあると押せます",
+                help="YouTube Data APIキーを使って、返信上位3件や投稿日時付きの最新コメントを直接取得します。",
             )
         if not has_target:
             st.sidebar.caption("※ URL またはキーワードを入力すると実行ボタンが有効になります。")
@@ -525,9 +563,14 @@ def render_fast_path_sidebar() -> None:
             else:
                 st.sidebar.error(msg)
 
-    if st.sidebar.button("🧪 返信付きサンプルで体験", width="stretch", key="btn_load_reply_sample"):
+    if st.sidebar.button(
+        "🧪 返信・時系列付きサンプルで体験",
+        width="stretch",
+        key="btn_load_reply_sample",
+        help="返信上位3件・実スレッド・投稿日時（時系列グラフ＆期間フィルタ）のすべてを1クリックで体験できます。",
+    ):
         st.session_state["active_override_df"] = build_sample_dataset_with_replies()
-        st.session_state["active_override_note"] = "体験用サンプル（返信上位3件＆実スレッド付き・15件）"
+        st.session_state["active_override_note"] = "体験用サンプル（返信上位3件・時系列日時付き・15件）"
         st.rerun()
 
     if "active_override_df" in st.session_state:
@@ -560,6 +603,7 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
                 key="persona_island_select",
                 on_change=_set_sidebar_panel,
                 args=("persona",),
+                help="どの話題の島のファン代表にインタビューするかを選びます。",
             )
             model_choice = st.selectbox(
                 "使用AIモデル",
@@ -567,6 +611,7 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
                 key="persona_model_select",
                 on_change=_set_sidebar_panel,
                 args=("persona",),
+                help="回答を作成するAIモデルを選びます。無料・制限回避の自動切替にも対応しています。",
             )
             chosen_cid = cluster_opts[chosen_label]
 
@@ -610,7 +655,13 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
         "🌏 多言語・文化文脈ナビ (海外スラング)",
         expanded=(st.session_state.get("active_sidebar_panel") == "intl"),
     ):
-        st.selectbox("プリセット選択", preset_keys, key="sb_intl_preset", on_change=_sync_intl_preset)
+        st.selectbox(
+            "プリセット選択",
+            preset_keys,
+            key="sb_intl_preset",
+            on_change=_sync_intl_preset,
+            help="英語・韓国語・繁体字などの海外ファン特有の褒め言葉やスラング例を切り替えて試せます。",
+        )
         custom_intl = st.text_area(
             "解析対象（英/韓/中など自由入力）",
             height=70,
@@ -630,21 +681,15 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
 
 
 def render_pulp_inline_section(df: pd.DataFrame, learning_boost: pd.Series | None = None) -> None:
-    """パネル①：企画用ベスト引用コメント集（操作ごとに即時切替＆開閉維持・PuLP/GA選択）"""
-    if "portfolio_pref" not in st.session_state:
-        st.session_state["portfolio_pref"] = {
-            "max_items": max(6, int(df["cluster"].nunique()) if len(df) else 6),
-            "max_tokens": 360,
-            "div_bonus": 4.0,
-            "min_one": True,
-            "solver": "PuLP",
-            "saved_count": 0,
-        }
-    pref = st.session_state["portfolio_pref"]
+    """パネル②：企画用ベスト引用コメント集（次回以降もデフォルト適用される永続化記憶対応）"""
     n_islands = int(df["cluster"].nunique()) if len(df) else 1
+    if "portfolio_pref" not in st.session_state:
+        st.session_state["portfolio_pref"] = load_user_portfolio_pref(default_items=max(6, n_islands))
+    pref = st.session_state["portfolio_pref"]
 
     st.caption(
-        "アルゴリズムや条件を切り替えると、下の引用コメント表と比較表が即座に更新されます（操作してもパネルは閉じません）。"
+        "会議資料や要約プロンプトにそのまま貼れる代表コメントを自動選出します。"
+        "「👍 好みに記憶」を押すと設定が保存され、次回以降もそのバランスがデフォルトとして自動適用されます。"
     )
 
     solver_choice = st.radio(
@@ -655,6 +700,7 @@ def render_pulp_inline_section(df: pd.DataFrame, learning_boost: pd.Series | Non
         key="opt_solver_choice",
         on_change=_set_main_panel,
         args=("pulp",),
+        help="PuLPは数学的に100%最適な組み合わせを厳密に選びます。GAは大量データでも素早く多様な候補を拾う近似手法です。",
     )
     use_pulp = solver_choice.startswith("🎯")
 
@@ -664,32 +710,35 @@ def render_pulp_inline_section(df: pd.DataFrame, learning_boost: pd.Series | Non
             "選出する代表コメント上限（件数）",
             max(2, n_islands),
             15,
-            max(int(pref["max_items"]), n_islands),
+            min(15, max(int(pref["max_items"]), n_islands)),
             key="opt_max_items",
             on_change=_set_main_panel,
             args=("pulp",),
+            help="最終的に引用コメント集として何件まで選び出すかの上限です。",
         )
     with c2:
         max_tokens = st.slider(
             "文字数予算上限 (Tokens)",
             150,
             900,
-            int(pref["max_tokens"]),
+            min(900, max(150, int(pref["max_tokens"]))),
             step=30,
             key="opt_max_tokens",
             on_change=_set_main_panel,
             args=("pulp",),
+            help="選んだコメントの合計文字数がこの予算内に収まるよう自動調整します。スライドやAI入力枠に収めたいときに使います。",
         )
     with c3:
         div_bonus = st.slider(
             "話題の多様性重視度",
             0.0,
             10.0,
-            float(pref["div_bonus"]),
+            min(10.0, max(0.0, float(pref["div_bonus"]))),
             step=0.5,
             key="opt_div_bonus",
             on_change=_set_main_panel,
             args=("pulp",),
+            help="数値を上げるほど、同じ話題ばかりに偏らず幅広い島からバランス良くコメントを拾うようになります。",
         )
     with c4:
         st.write("")
@@ -700,6 +749,7 @@ def render_pulp_inline_section(df: pd.DataFrame, learning_boost: pd.Series | Non
             disabled=not use_pulp,
             on_change=_set_main_panel,
             args=("pulp",),
+            help="オンにすると、すべての話題の島から必ず1件以上ずつ代表コメントを漏れなく選び出します（PuLP選択時）。",
         )
 
     pulp_res = solve_portfolio_pulp(
@@ -721,7 +771,6 @@ def render_pulp_inline_section(df: pd.DataFrame, learning_boost: pd.Series | Non
     active_name = "🎯 PuLP（厳密解）" if use_pulp else "⚡ GA（遺伝的アルゴリズム）"
     st.session_state["latest_pulp_selected"] = active_res["selected"]
 
-    # 切替結果が一目でわかる即時ステータスバー
     st.success(
         f"**現在の表示:** `{active_name}` ｜ 選出 **{len(active_res['selected'])} 件** ｜ "
         f"文字コスト **{active_res['total_tokens']} / {max_tokens}** ｜ カバー島数 **{active_res['clusters_covered']} 島**"
@@ -734,11 +783,11 @@ def render_pulp_inline_section(df: pd.DataFrame, learning_boost: pd.Series | Non
     with mem_l:
         if pref["saved_count"] > 0:
             st.caption(
-                f"🧠 記憶済みの好み設定（学習 {pref['saved_count']} 回）: "
+                f"🧠 デフォルト適用中の好み設定（保存 {pref['saved_count']} 回）: "
                 f"`{pref.get('solver', 'PuLP')}` / 件数 `{pref['max_items']}` / 文字予算 `{pref['max_tokens']}` / 多様性 `{pref['div_bonus']}`"
             )
         else:
-            st.caption("💡 良い選出バランスが見つかったら、右のボタンで好みを記憶できます（※閲覧セッション中有効）。")
+            st.caption("💡 良い選出バランスが見つかったら、右のボタンで次回以降のデフォルト設定として記憶できます。")
     with mem_r:
         if st.button(
             "👍 この選出バランスを好みに記憶",
@@ -747,8 +796,9 @@ def render_pulp_inline_section(df: pd.DataFrame, learning_boost: pd.Series | Non
             width="stretch",
             on_click=_set_main_panel,
             args=("pulp",),
+            help="現在のアルゴリズム・件数・文字数予算・多様性の設定を保存し、次回開いたときもこのバランスを初期値にします。",
         ):
-            st.session_state["portfolio_pref"] = {
+            new_pref = {
                 "max_items": max_items,
                 "max_tokens": max_tokens,
                 "div_bonus": div_bonus,
@@ -756,7 +806,9 @@ def render_pulp_inline_section(df: pd.DataFrame, learning_boost: pd.Series | Non
                 "solver": "PuLP" if use_pulp else "GA",
                 "saved_count": int(pref["saved_count"]) + 1,
             }
-            st.success("この選出バランスをあなたの好みとして記憶しました！")
+            st.session_state["portfolio_pref"] = new_pref
+            save_user_portfolio_pref(new_pref)
+            st.success("この選出バランスを次回以降のデフォルト設定として記憶・保存しました！")
             st.rerun()
 
     cols = [c for c in ["cluster_label", "like_count", "token_cost", "pos_neg_ratio", "text"] if c in active_res["selected"].columns]
@@ -771,7 +823,13 @@ def render_pulp_inline_section(df: pd.DataFrame, learning_boost: pd.Series | Non
         active_res["selected"][cols].rename(columns=sel_rename),
         width="stretch",
         hide_index=True,
-        column_config={"代表コメント本文": st.column_config.TextColumn(width="large")},
+        column_config={
+            "話題の島": st.column_config.TextColumn(help="この代表コメントが属している話題グループです。"),
+            "いいね数": st.column_config.NumberColumn(help="このコメントが獲得したいいね数です。"),
+            "文字コスト": st.column_config.NumberColumn(help="このコメントを引用したときに消費する文字数（トークン目安）です。"),
+            "ポジネガ比率": st.column_config.TextColumn(help="文脈から読み取った好意度（ポジ）と批判度（ネガ）のバランスです。"),
+            "代表コメント本文": st.column_config.TextColumn(width="large", help="そのまま資料やAI要約に引用できる代表コメントの本文です。"),
+        },
     )
 
     st.markdown("**⚙️ アルゴリズム比較（切替に合わせて即時更新）**")
@@ -795,239 +853,277 @@ def render_pulp_inline_section(df: pd.DataFrame, learning_boost: pd.Series | Non
             },
         ]
     )
-    st.dataframe(comp, width="stretch", hide_index=True)
-
-
-def render_island_discovery_and_flow_section(df: pd.DataFrame) -> None:
-    """パネル②：UCB 注目島推薦（項目説明＋学習影響の全体/個別ON/OFF）＆ 島別深掘り"""
-    fb, apply_learning, active_cids = _get_learning_controls()
-
-    st.markdown("**1. 次に深掘りすべき注目「島」の自動推薦（ベイズ最適化 UCB ＆ 特徴類似学習）**")
-    st.caption(
-        "「👍 有用として学習」を押すと、その島と**特徴（言葉遣い）が似た別の島やコメント**にも自動でブーストがかかり、"
-        "推薦順位やメイン画面の集計結果に反映されます。下のスイッチで『学習あり vs なし』や『特定の学習だけ除外』を自在に切り替えられます。"
-    )
-
-    # 学習影響の全体 ON/OFF ＋ 履歴リセット
-    ctrl_l, ctrl_r = st.columns([3, 1.3])
-    with ctrl_l:
-        st.toggle(
-            "✨ 学習影響を推薦順位・メイン集計に反映する（OFF で学習ゼロの初期状態と比較）",
-            key="apply_learning_effect",
-            on_change=_set_main_panel,
-            args=("discover",),
-        )
-    with ctrl_r:
-        st.button(
-            "🗑️ 学習履歴リセット",
-            key="btn_reset_learning",
-            width="stretch",
-            on_click=_reset_learning_history,
-            disabled=(len(fb) == 0),
-        )
-
-    # 島ごとの個別学習 ON/OFF（どの学習を反映させ、どれを消すか選択）
-    cluster_id_to_label = {
-        int(c): (str(df[df["cluster"] == c]["cluster_label"].iloc[0]) if "cluster_label" in df.columns else f"島{c}")
-        for c in sorted(df["cluster"].unique())
-    }
-    if fb:
-        learned_label_map = {
-            f"{cluster_id_to_label.get(int(cid), f'島{cid}')} ({int(v.get('clicks', 0))}回学習)": int(cid)
-            for cid, v in fb.items()
-            if int(v.get("clicks", 0)) > 0
-        }
-        default_labels = [lbl for lbl, cid in learned_label_map.items() if cid in active_cids]
-        selected_labels = st.multiselect(
-            "適用中の学習ソース（× で外すと、その島の学習影響だけを反映させない状態にできます）",
-            options=list(learned_label_map.keys()),
-            default=default_labels,
-            key="active_learning_labels_select",
-            disabled=not bool(st.session_state["apply_learning_effect"]),
-            on_change=_set_main_panel,
-            args=("discover",),
-        )
-        st.session_state["active_learning_cids"] = [learned_label_map[lbl] for lbl in selected_labels]
-        active_cids = st.session_state["active_learning_cids"]
-
-    kappa = st.slider(
-        "定番の人気トピック重視 (0.2) ⇔ 未確認の穴場トピック重視 (3.0)［探索係数 κ］",
-        0.2,
-        3.0,
-        1.2,
-        step=0.2,
-        key="ucb_kappa_slider",
-        on_change=_set_main_panel,
-        args=("discover",),
-    )
-
-    rec_df = recommend_islands_bayesian(
-        df,
-        kappa=kappa,
-        island_feedback=fb,
-        apply_learning=bool(st.session_state["apply_learning_effect"]),
-        active_feedback_clusters=active_cids,
-    )
     st.dataframe(
-        rec_df.drop(columns=["cluster"], errors="ignore"),
+        comp,
         width="stretch",
         hide_index=True,
         column_config={
-            "島ラベル": st.column_config.TextColumn(help="話題ごとのグループ名（入力キーワードまたは頻出語）"),
-            "タイプ判定": st.column_config.TextColumn(help="感情のバラつきが大きければ『意見対立・議論』、まとまっていれば『深い共感・熱量』"),
-            "コメント数": st.column_config.NumberColumn(help="その島に含まれるコメント総数"),
-            "感情標準偏差(対立度)": st.column_config.NumberColumn(help="ポジとネガの混在度。大きいほど賛否両論で議論が活発"),
-            "深掘り学習回数": st.column_config.NumberColumn(help="『👍 有用として学習』が押された回数（反映OFFや個別除外時は0）"),
-            "類似ブースト": st.column_config.NumberColumn(help="学習した島と特徴が似ている度合いに応じて自動加算されるボーナス点"),
-            "ベイズ獲得スコア(UCB)": st.column_config.NumberColumn(help="熱量・対立度・未確認ボーナス・類似ブーストの総合推薦スコア（高いほど注目）"),
+            "状態": st.column_config.TextColumn(help="現在上の表に表示されているアルゴリズムに『✅ 表示中』が付きます。"),
+            "総合価値スコア": st.column_config.NumberColumn(help="いいね・返信の熱量と話題の多様性を合計したスコアです。高いほど優秀な組み合わせです。"),
+            "カバー島数": st.column_config.NumberColumn(help="選んだコメント群がいくつの話題の島を網羅できているかを示します。"),
+            "計算時間 (ms)": st.column_config.NumberColumn(help="最適な組み合わせを見つけ出すまでにかかった時間（1000分の1秒単位）です。"),
         },
     )
-    st.caption(
-        "ℹ️ **各項目の見方:** `対立度`＝賛否の分かれ具合 ／ `類似ブースト`＝学習した島に似た話題への自動加点 ／ `UCBスコア`＝次に深掘りすべき総合優先度（各列見出しにカーソルを合わせても説明が出ます）"
+
+
+def render_island_discovery_and_flow_section(df: pd.DataFrame) -> None:
+    """パネル③：3サブタブ構成（①注目島ランキング ②投稿スタイル・感情比較 ③会話の流れ Lv1→3）"""
+    fb, apply_learning, active_cids = _get_learning_controls()
+
+    sub_t1, sub_t2, sub_t3 = st.tabs(
+        [
+            "🧭 ① 注目島ランキング（AI推薦＆学習）",
+            "📊 ② 投稿スタイル・感情比較",
+            "🌊 ③ 会話の流れ（Lv1→2→3）",
+        ]
     )
 
-    fb_col1, fb_col2 = st.columns([3, 1])
-    cluster_opts = {label: cid for cid, label in cluster_id_to_label.items()}
-    with fb_col1:
-        fb_label = st.selectbox(
-            "深掘りして役に立った「島」を選択（特徴を学習して類似島へも波及）",
-            list(cluster_opts.keys()),
-            key="fb_island_select",
+    with sub_t1:
+        st.caption(
+            "「👍 有用として学習」を押すと、その島と**言葉遣いが似た別の島やコメント**にも自動で『好み一致ボーナス』が加わります。"
+            "下のスイッチで『学習あり vs なし』や『特定の島の学習だけ外す』をいつでも切り替えられます。"
+        )
+
+        ctrl_l, ctrl_r = st.columns([3, 1.3])
+        with ctrl_l:
+            st.toggle(
+                "✨ 学習影響を推薦順位・メイン集計に反映する（OFF で学習ゼロの初期状態と比較）",
+                key="apply_learning_effect",
+                on_change=_set_main_panel,
+                args=("discover",),
+                help="オンにすると、あなたが注目マークを付けた話題と似た島・コメントが優先的に上位へ表示されます。オフにすると学習前のフラットな順位へ戻ります。",
+            )
+        with ctrl_r:
+            st.button(
+                "🗑️ 学習履歴リセット",
+                key="btn_reset_learning",
+                width="stretch",
+                on_click=_reset_learning_history,
+                disabled=(len(fb) == 0),
+                help="これまでに付けた注目マークの履歴をすべて消去して最初に戻します。",
+            )
+
+        cluster_id_to_label = {
+            int(c): (str(df[df["cluster"] == c]["cluster_label"].iloc[0]) if "cluster_label" in df.columns else f"島{c}")
+            for c in sorted(df["cluster"].unique())
+        }
+        if fb:
+            learned_label_map = {
+                f"{cluster_id_to_label.get(int(cid), f'島{cid}')} ({int(v.get('clicks', 0))}回学習)": int(cid)
+                for cid, v in fb.items()
+                if int(v.get("clicks", 0)) > 0
+            }
+            default_labels = [lbl for lbl, cid in learned_label_map.items() if cid in active_cids]
+            selected_labels = st.multiselect(
+                "適用中の学習ソース（× で外すと、その島の学習影響だけを反映させない状態にできます）",
+                options=list(learned_label_map.keys()),
+                default=default_labels,
+                key="active_learning_labels_select",
+                disabled=not bool(st.session_state["apply_learning_effect"]),
+                on_change=_set_main_panel,
+                args=("discover",),
+                help="ここに残っている島の傾向だけが推薦順位やメイン表に効きます。特定の島の影響を消したいときは『×』で外してください。",
+            )
+            st.session_state["active_learning_cids"] = [learned_label_map[lbl] for lbl in selected_labels]
+            active_cids = st.session_state["active_learning_cids"]
+
+        kappa = st.slider(
+            "定番の人気トピック重視 (0.2) ⇔ まだ見ていない穴場トピック重視 (3.0)",
+            0.2,
+            3.0,
+            1.2,
+            step=0.2,
+            key="ucb_kappa_slider",
             on_change=_set_main_panel,
             args=("discover",),
+            help="左に寄せると『いいねが多い定番の話題』を優先し、右に寄せると『あなたがまだチェックしていない穴場の話題』を優先して推薦します。",
         )
-    with fb_col2:
-        st.write("")
-        if st.button(
-            "👍 有用として学習",
-            key="btn_island_feedback",
-            type="primary",
-            width="stretch",
-            on_click=_enable_learning_panel,
-        ):
-            cid = cluster_opts[fb_label]
-            cur = st.session_state["island_feedback"].get(cid, {"clicks": 0, "reward_sum": 0.0})
-            st.session_state["island_feedback"][cid] = {
-                "clicks": int(cur["clicks"]) + 1,
-                "reward_sum": float(cur["reward_sum"]) + 1.5,
+
+        rec_df = recommend_islands_bayesian(
+            df,
+            kappa=kappa,
+            island_feedback=fb,
+            apply_learning=bool(st.session_state["apply_learning_effect"]),
+            active_feedback_clusters=active_cids,
+        )
+        # 内部計算用列名はテスト互換のため保持し、画面表示のみ初心者向け日本語へリネーム
+        rec_display = rec_df.drop(columns=["cluster"], errors="ignore").rename(
+            columns={
+                "感情標準偏差(対立度)": "賛否の分かれ具合",
+                "深掘り学習回数": "あなたの注目マーク数",
+                "類似ブースト": "好み一致ボーナス",
+                "ベイズ獲得スコア(UCB)": "次に見るべき注目度",
             }
-            if cid not in st.session_state["active_learning_cids"]:
-                st.session_state["active_learning_cids"].append(cid)
-            st.success(f"「{fb_label}」の特徴を学習しました！類似する島やコメントにもブーストが反映されます。")
-            st.rerun()
-
-    st.divider()
-    st.markdown("**2. 島ごとの投稿スタイル ＆ ポジネガ 4 分類比較**")
-    styled_df = classify_posting_styles(df)
-    if len(styled_df) == 0:
-        return
-
-    c_left, c_right = st.columns(2)
-    with c_left:
-        cross_style = styled_df.groupby(["cluster_label", "posting_style"]).size().reset_index(name="件数")
-        fig_style = px.bar(
-            cross_style,
-            x="cluster_label",
-            y="件数",
-            color="posting_style",
-            barmode="stack",
-            title="島ごとの投稿スタイル構成比",
         )
-        fig_style.update_layout(xaxis_title="クラスター (話題の島)", yaxis_title="コメント数", height=310)
-        st.plotly_chart(fig_style, width="stretch")
-
-    with c_right:
-        cross_pol = styled_df.groupby(["cluster_label", "polarity_ja"]).size().reset_index(name="件数")
-        fig_pol = px.bar(
-            cross_pol,
-            x="cluster_label",
-            y="件数",
-            color="polarity_ja",
-            barmode="stack",
-            title="島ごとの文脈ポジネガ 4 分類構成比",
-            color_discrete_map={
-                "ポジティブのみ": "#16A34A",
-                "ネガティブのみ": "#E63946",
-                "両方（混在）": "#F97316",
-                "いずれでもない（中立）": "#94A3B8",
+        st.dataframe(
+            rec_display,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "島ラベル": st.column_config.TextColumn(help="似ているコメント同士をまとめた話題グループの名前です。"),
+                "タイプ判定": st.column_config.TextColumn(help="その話題が『賛否が割れて議論が熱い島』なのか『みんなで共感して盛り上がっている島』なのかを自動判定した結果です。"),
+                "コメント数": st.column_config.NumberColumn(help="その話題グループに含まれているコメントの総数です。"),
+                "賛否の分かれ具合": st.column_config.NumberColumn(help="褒める声と批判する声がどれだけ混ざっているかを示す数値です。数値が大きいほど意見が割れて議論が白熱しています。"),
+                "あなたの注目マーク数": st.column_config.NumberColumn(help="あなたが下の『👍 有用として学習』ボタンを押してこの島をマークした回数です（反映OFFや個別除外時は0になります）。"),
+                "好み一致ボーナス": st.column_config.NumberColumn(help="あなたがマークした島と『言葉遣いやテーマが似ている島』に対して、AIが自動で上乗せする加点です。"),
+                "次に見るべき注目度": st.column_config.NumberColumn(help="いいねの勢い・賛否の熱さ・未チェック度・好み一致ボーナスを合算した総合おすすめスコアです。上位の島から読むと発見が多くなります。"),
             },
         )
-        fig_pol.update_layout(xaxis_title="クラスター (話題の島)", yaxis_title="コメント数", height=310)
-        st.plotly_chart(fig_pol, width="stretch")
 
-    st.divider()
-    st.markdown("**3. 🌊 同一話題・同一スレッド内の会話の流れ（傾向ワード象徴 × 各Lvいいね上位3件）**")
+        fb_col1, fb_col2 = st.columns([3, 1])
+        cluster_opts = {label: cid for cid, label in cluster_id_to_label.items()}
+        with fb_col1:
+            fb_label = st.selectbox(
+                "深掘りして役に立った「島」を選択（特徴を学習して類似島へも波及）",
+                list(cluster_opts.keys()),
+                key="fb_island_select",
+                on_change=_set_main_panel,
+                args=("discover",),
+                help="「こういう話題をもっと優先して見たい」と思う島を選んで、右の学習ボタンを押します。",
+            )
+        with fb_col2:
+            st.write("")
+            if st.button(
+                "👍 有用として学習",
+                key="btn_island_feedback",
+                type="primary",
+                width="stretch",
+                on_click=_enable_learning_panel,
+                help="選んだ島の特徴をAIに覚えさせ、似ている島やコメントが次回から優先表示されるようにします。",
+            ):
+                cid = cluster_opts[fb_label]
+                cur = st.session_state["island_feedback"].get(cid, {"clicks": 0, "reward_sum": 0.0})
+                st.session_state["island_feedback"][cid] = {
+                    "clicks": int(cur["clicks"]) + 1,
+                    "reward_sum": float(cur["reward_sum"]) + 1.5,
+                }
+                if cid not in st.session_state["active_learning_cids"]:
+                    st.session_state["active_learning_cids"].append(cid)
+                st.success(f"「{fb_label}」の特徴を学習しました！類似する島やコメントにも『好み一致ボーナス』が反映されます。")
+                st.rerun()
 
-    thread_rows = []
-    for _, r in styled_df.sort_values("like_count", ascending=False).iterrows():
-        reps = parse_top_replies(r.get("top_replies"), max_n=3)
-        if reps:
-            thread_rows.append((r, reps))
-            if len(thread_rows) >= 2:
-                break
+    styled_df = classify_posting_styles(df)
 
-    if thread_rows:
-        st.success("💬 同一投稿に対する実際の返信スレッド（親コメント ➡ 返信の連鎖）を検出しました。")
-        for parent_row, reps in thread_rows:
-            st.markdown(f"**【親投稿・火種】** `{parent_row['cluster_label']}` (👍{int(parent_row['like_count'])}) {parent_row['text']}")
-            for idx_r, rep in enumerate(reps, start=1):
-                st.caption(f" ↳ **返信 {idx_r}** (👍{int(rep.get('like_count', 0))}) {rep.get('text', '')}")
-        st.divider()
+    with sub_t2:
+        if len(styled_df) == 0:
+            st.caption("対象コメントがありません。")
+        else:
+            st.caption("各クラスター（話題の島）ごとに『どんな書き方のコメントが多いか』と『好意・批判の割合』を並べて比較できます。")
+            c_left, c_right = st.columns(2)
+            with c_left:
+                cross_style = styled_df.groupby(["cluster_label", "posting_style"]).size().reset_index(name="件数")
+                fig_style = px.bar(
+                    cross_style,
+                    x="cluster_label",
+                    y="件数",
+                    color="posting_style",
+                    barmode="stack",
+                    title="島ごとの投稿スタイル構成比",
+                )
+                fig_style.update_layout(xaxis_title="クラスター (話題の島)", yaxis_title="コメント数", height=320)
+                st.plotly_chart(fig_style, width="stretch")
 
-    island_choices = sorted(styled_df["cluster_label"].unique().tolist())
-    focus_island = st.selectbox(
-        "会話の流れを見る対象の島（同一話題内で追跡）",
-        island_choices,
-        key="flow_focus_island",
-        on_change=_set_main_panel,
-        args=("discover",),
-    )
-    sub_df = styled_df[styled_df["cluster_label"] == focus_island]
-    total_n = max(1, len(sub_df))
+            with c_right:
+                cross_pol = styled_df.groupby(["cluster_label", "polarity_ja"]).size().reset_index(name="件数")
+                fig_pol = px.bar(
+                    cross_pol,
+                    x="cluster_label",
+                    y="件数",
+                    color="polarity_ja",
+                    barmode="stack",
+                    title="島ごとの文脈ポジネガ 4 分類構成比",
+                    color_discrete_map={
+                        "ポジティブのみ": "#16A34A",
+                        "ネガティブのみ": "#E63946",
+                        "両方（混在）": "#F97316",
+                        "いずれでもない（中立）": "#94A3B8",
+                    },
+                )
+                fig_pol.update_layout(xaxis_title="クラスター (話題の島)", yaxis_title="コメント数", height=320)
+                st.plotly_chart(fig_pol, width="stretch")
 
-    lv1 = sub_df[(sub_df["polarity"] == "neutral") & (sub_df["text"].astype(str).str.len() < 40)]
-    lv2 = sub_df[sub_df["polarity"] != "neutral"]
-    lv3 = sub_df[(sub_df["text"].astype(str).str.len() >= 40) | (sub_df["reply_count"] >= 1)]
+    with sub_t3:
+        if len(styled_df) == 0:
+            st.caption("対象コメントがありません。")
+        else:
+            st.caption(
+                "同じ話題の中で『最初にどんな短文が火種になり（Lv1）→ どう感情が動き（Lv2）→ どんな長文考察へ発展したか（Lv3）』を、"
+                "傾向ワードを象徴するいいね上位3件ずつで追えます。"
+            )
+            thread_rows = []
+            for _, r in styled_df.sort_values("like_count", ascending=False).iterrows():
+                reps = parse_top_replies(r.get("top_replies"), max_n=3)
+                if reps:
+                    thread_rows.append((r, reps))
+                    if len(thread_rows) >= 2:
+                        break
 
-    kw1 = extract_stage_keywords(lv1["text"].tolist(), top_n=3)
-    kw2 = extract_stage_keywords(lv2["text"].tolist(), top_n=3)
-    kw3 = extract_stage_keywords(lv3["text"].tolist(), top_n=3)
+            if thread_rows:
+                st.success("💬 同一投稿に対する実際の返信スレッド（親コメント ➡ 返信の連鎖）を検出しました。")
+                for parent_row, reps in thread_rows:
+                    st.markdown(f"**【親投稿・火種】** `{parent_row['cluster_label']}` (👍{int(parent_row['like_count'])}) {parent_row['text']}")
+                    for idx_r, rep in enumerate(reps, start=1):
+                        st.caption(f" ↳ **返信 {idx_r}** (👍{int(rep.get('like_count', 0))}) {rep.get('text', '')}")
+                st.divider()
 
-    p1 = len(lv1) / total_n * 100.0
-    p2 = len(lv2) / total_n * 100.0
-    p3 = len(lv3) / total_n * 100.0
+            island_choices = sorted(styled_df["cluster_label"].unique().tolist())
+            focus_island = st.selectbox(
+                "会話の流れを見る対象の島（同一話題内で追跡）",
+                island_choices,
+                key="flow_focus_island",
+                on_change=_set_main_panel,
+                args=("discover",),
+                help="どの話題グループの中での会話の盛り上がり方（Lv1→2→3）を見るかを選びます。",
+            )
+            sub_df = styled_df[styled_df["cluster_label"] == focus_island]
+            total_n = max(1, len(sub_df))
 
-    s1, arr1, s2, arr2, s3 = st.columns([3, 0.35, 3, 0.35, 3])
-    stages = [
-        (s1, "Lv1. 火種・ライト反応", p1, lv1, kw1, 60),
-        (s2, "Lv2. 感情の増幅・分岐", p2, lv2, kw2, 80),
-        (s3, "Lv3. 具体的考察・議論深化", p3, lv3, kw3, 110),
-    ]
-    for col, title, pct, sub, kws, clip_len in stages:
-        with col:
-            st.markdown(f"**{title}**")
-            st.metric("この島内での割合", f"{pct:.1f}% ({len(sub)} / {total_n} 件)")
-            if kws:
-                st.caption(f"🏷️ 傾向ワード: `{'` `'.join(kws)}`")
-            top3_stage = select_stage_representative_top3(sub, kws, top_n=3)
-            if len(top3_stage) == 0:
-                st.caption("（該当コメントなし）")
-            for idx_ex, (_, ex) in enumerate(top3_stage.iterrows(), start=1):
-                txt = str(ex["text"])
-                shown = txt if len(txt) <= clip_len else txt[:clip_len] + "…"
-                st.caption(f"**{idx_ex}位** (👍{int(ex['like_count'])}) {shown}")
+            lv1 = sub_df[(sub_df["polarity"] == "neutral") & (sub_df["text"].astype(str).str.len() < 40)]
+            lv2 = sub_df[sub_df["polarity"] != "neutral"]
+            lv3 = sub_df[(sub_df["text"].astype(str).str.len() >= 40) | (sub_df["reply_count"] >= 1)]
 
-    with arr1:
-        st.markdown("<div style='text-align:center; font-size:24px; padding-top:70px;'>➡</div>", unsafe_allow_html=True)
-    with arr2:
-        st.markdown("<div style='text-align:center; font-size:24px; padding-top:70px;'>➡</div>", unsafe_allow_html=True)
+            kw1 = extract_stage_keywords(lv1["text"].tolist(), top_n=3)
+            kw2 = extract_stage_keywords(lv2["text"].tolist(), top_n=3)
+            kw3 = extract_stage_keywords(lv3["text"].tolist(), top_n=3)
+
+            p1 = len(lv1) / total_n * 100.0
+            p2 = len(lv2) / total_n * 100.0
+            p3 = len(lv3) / total_n * 100.0
+
+            s1, arr1, s2, arr2, s3 = st.columns([3, 0.35, 3, 0.35, 3])
+            stages = [
+                (s1, "Lv1. 火種・ライト反応", p1, lv1, kw1, 60, "短いツッコミや名前呼びなど、話題が広がるきっかけになった投稿の割合です。"),
+                (s2, "Lv2. 感情の増幅・分岐", p2, lv2, kw2, 80, "明確な称賛・不満・葛藤などの感情が表に出て共感や議論が膨らんだ投稿の割合です。"),
+                (s3, "Lv3. 具体的考察・議論深化", p3, lv3, kw3, 110, "40文字以上の詳しい感想・考察や、返信のやり取りへ発展した濃い投稿の割合です。"),
+            ]
+            for col, title, pct, sub, kws, clip_len, help_txt in stages:
+                with col:
+                    st.markdown(f"**{title}**")
+                    st.metric("この島内での割合", f"{pct:.1f}% ({len(sub)} / {total_n} 件)", help=help_txt)
+                    if kws:
+                        st.caption(f"🏷️ 傾向ワード: `{'` `'.join(kws)}`")
+                    top3_stage = select_stage_representative_top3(sub, kws, top_n=3)
+                    if len(top3_stage) == 0:
+                        st.caption("（該当コメントなし）")
+                    for idx_ex, (_, ex) in enumerate(top3_stage.iterrows(), start=1):
+                        txt = str(ex["text"])
+                        shown = txt if len(txt) <= clip_len else txt[:clip_len] + "…"
+                        st.caption(f"**{idx_ex}位** (👍{int(ex['like_count'])}) {shown}")
+
+            with arr1:
+                st.markdown("<div style='text-align:center; font-size:24px; padding-top:70px;'>➡</div>", unsafe_allow_html=True)
+            with arr2:
+                st.markdown("<div style='text-align:center; font-size:24px; padding-top:70px;'>➡</div>", unsafe_allow_html=True)
 
 
 def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> pd.DataFrame:
-    if is_real:
-        st.success(f"データソース (情報元): {source_note}")
+    # どのデータを見ているか一目で分かるステータスバー
+    if "active_override_df" in st.session_state:
+        st.warning(f"🧪 **現在のデータ:** {source_note}（左サイドバーのボタンで初期の蓄積実データへいつでも戻せます）")
+    elif is_real:
+        st.success(f"📂 **現在のデータ:** {source_note}")
     else:
-        st.caption(f"データソース (情報元): {source_note}")
+        st.info(f"🧪 **現在のデータ:** {source_note}")
 
     if "fast_path_result" in st.session_state:
         with st.expander("⚡ 直近の Cloud Run Fast Path (即時解析) レスポンス", expanded=True):
@@ -1039,6 +1135,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
             "min_replies": 0,
             "n_clusters": 5,
             "min_sim": 0.05,
+            "date_range": None,
         }
     cp = st.session_state["cluster_params"]
 
@@ -1048,48 +1145,92 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     ]
     has_island_kw = len(active_island_kw_keys) > 0
 
-    hdr_l, hdr_r = st.columns([3.5, 1.3])
-    with hdr_l:
-        st.markdown("#### 🎛️ 分析条件・クラスター形成の事前調整")
-    with hdr_r:
-        st.button("🔄 分析条件を初期値にリセット", key="btn_reset_all_cond", width="stretch", on_click=_reset_all_conditions)
+    st.markdown("#### 🎛️ 分析条件・クラスター形成の事前調整")
 
     if has_island_kw:
         st.caption("🔒 各クラスター（島）ごとの個別キーワードが入力されているため、全体キーワードはロック中です（矛盾防止）。")
 
     k1, k2, k3, k4, k5 = st.columns([1.4, 1.4, 1.4, 1.2, 0.9])
     with k1:
-        g_kw1 = st.text_input("全体キーワード 1", placeholder="例①: ライブ", key="global_kw_1", disabled=has_island_kw)
+        g_kw1 = st.text_input(
+            "全体キーワード 1",
+            placeholder="例①: ライブ",
+            key="global_kw_1",
+            disabled=has_island_kw,
+            help="この言葉を含むコメントだけに絞り込んでから、話題の島を作り直します（入力してEnterで即反映）。",
+        )
     with k2:
-        g_kw2 = st.text_input("全体キーワード 2", placeholder="例②: 演出", key="global_kw_2", disabled=has_island_kw)
+        g_kw2 = st.text_input(
+            "全体キーワード 2",
+            placeholder="例②: 演出",
+            key="global_kw_2",
+            disabled=has_island_kw,
+            help="2つ目の絞り込みキーワードです。右のAND/OR設定と組み合わせて使います。",
+        )
     with k3:
-        g_kw3 = st.text_input("全体キーワード 3", placeholder="例③: 声優", key="global_kw_3", disabled=has_island_kw)
+        g_kw3 = st.text_input(
+            "全体キーワード 3",
+            placeholder="例③: 声優",
+            key="global_kw_3",
+            disabled=has_island_kw,
+            help="3つ目の絞り込みキーワードです。空欄のままでも構いません。",
+        )
     with k4:
         g_mode = st.radio(
             "全体3枠の条件",
             ["AND (すべて含む)", "OR (いずれか含む)"],
             key="global_kw_mode",
             disabled=has_island_kw,
+            help="ANDは『入力した言葉をすべて含むコメント』、ORは『どれか1つでも含むコメント』を残します。",
         )
     with k5:
         st.write("")
         st.write("")
-        st.button("🧹 クリア", key="btn_clear_global_kw", width="stretch", on_click=_clear_global_keywords, disabled=has_island_kw)
+        st.button(
+            "🧹 クリア",
+            key="btn_clear_global_kw",
+            width="stretch",
+            on_click=_clear_global_keywords,
+            disabled=has_island_kw,
+            help="入力した全体キーワード3枠を一括で空にします。",
+        )
 
     active_global_kws = [] if has_island_kw else [g_kw1, g_kw2, g_kw3]
     has_global_kw = any(k.strip() for k in active_global_kws)
     global_mode_key = "AND" if str(g_mode).startswith("AND") else "OR"
 
+    # 日時列の自動検出（BigQuery 蓄積データ・API取得・サンプルデータの時系列期間指定に対応）
+    dt_series, dt_col_name = extract_datetime_series(df)
+    has_dates = dt_series is not None and dt_series.notna().sum() >= 2
+
     with st.form("recluster_condition_form"):
         r1c1, r1c2, r1c3, r1c4 = st.columns([1.5, 1.5, 1.5, 1.5])
         with r1c1:
             max_like = int(df["like_count"].max()) if len(df) else 100
-            f_min_likes = st.slider("いいね数フィルタ（下限）", 0, max(10, max_like), int(cp["min_likes"]))
+            f_min_likes = st.slider(
+                "いいね数フィルタ（下限）",
+                0,
+                max(10, max_like),
+                min(int(cp["min_likes"]), max(10, max_like)),
+                help="指定したいいね数以上のコメントだけを残して分析します。反応が大きい本音だけを見たいときに上げてください。",
+            )
         with r1c2:
             max_rep = int(df["reply_count"].max()) if len(df) else 5
-            f_min_replies = st.slider("返信数フィルタ（下限）", 0, max(5, max_rep), int(cp["min_replies"]))
+            f_min_replies = st.slider(
+                "返信数フィルタ（下限）",
+                0,
+                max(5, max_rep),
+                min(int(cp["min_replies"]), max(5, max_rep)),
+                help="指定した返信数以上のコメントだけを残します。会話や議論が起きた投稿だけを見たいときに上げてください。",
+            )
         with r1c3:
-            f_n_clusters = st.slider("クラスター（島）形成数 (2〜8)", 2, 8, min(8, max(2, int(cp["n_clusters"]))))
+            f_n_clusters = st.slider(
+                "クラスター（島）形成数 (2〜8)",
+                2,
+                8,
+                min(8, max(2, int(cp["n_clusters"]))),
+                help="似ているコメント同士をいくつ（2〜8個）の話題グループに分けるかを決めます。",
+            )
         with r1c4:
             f_min_sim = st.slider(
                 "コサイン類似度 一律閾値 (0〜1)",
@@ -1097,9 +1238,28 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                 1.00,
                 float(cp["min_sim"]),
                 step=0.05,
-                help="0〜1 で調整できます。0.8 以上にすると大半が「島-1: 独立・その他」に分離されます。",
+                help="コメント同士がどれくらい似ていれば同じ島に入れるかの厳しさです。数値を上げるほど厳しくなり、どの島にも似ないコメントは『島-1: 独立・その他』へ分離されます。",
             )
 
+        f_date_range = None
+        if has_dates and dt_series is not None:
+            min_d = dt_series.min().date()
+            max_d = dt_series.max().date()
+            if min_d < max_d:
+                saved_dr = cp.get("date_range")
+                if isinstance(saved_dr, (list, tuple)) and len(saved_dr) == 2 and min_d <= saved_dr[0] <= saved_dr[1] <= max_d:
+                    default_dr = (saved_dr[0], saved_dr[1])
+                else:
+                    default_dr = (min_d, max_d)
+                f_date_range = st.slider(
+                    f"📅 分析期間フィルタ（投稿日時 `{dt_col_name}` で絞り込み）",
+                    min_value=min_d,
+                    max_value=max_d,
+                    value=default_dr,
+                    help="指定した期間内に投稿されたコメントだけを対象にして、話題の島や時系列トレンドを再計算します。",
+                )
+
+        st.caption("※ 上のスライダー条件（いいね・返信・島数・類似度・期間）は、下の実行ボタンを押すとグラフと表に反映されます。")
         submitted = st.form_submit_button("🔄 この分析条件で再クラスタリングを実行", type="primary", width="stretch")
         if submitted:
             st.session_state["cluster_params"] = {
@@ -1107,11 +1267,19 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                 "min_replies": f_min_replies,
                 "n_clusters": f_n_clusters,
                 "min_sim": f_min_sim,
+                "date_range": f_date_range,
             }
             cp = st.session_state["cluster_params"]
 
+    base_for_filter = df.copy()
+    applied_dr = cp.get("date_range")
+    if has_dates and dt_series is not None and isinstance(applied_dr, (list, tuple)) and len(applied_dr) == 2:
+        d_start, d_end = applied_dr[0], applied_dr[1]
+        mask_dt = (dt_series.dt.date >= d_start) & (dt_series.dt.date <= d_end)
+        base_for_filter = base_for_filter[mask_dt].copy()
+
     filtered = filter_comments_three_slots(
-        df,
+        base_for_filter,
         min_likes=int(cp["min_likes"]),
         min_replies=int(cp["min_replies"]),
         keywords=active_global_kws,
@@ -1133,6 +1301,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         exclude_noise = st.checkbox(
             "🧹 島-1（独立・その他）を除外して純粋な話題クラスターだけを表示する",
             key="exclude_noise_island",
+            help="どの話題グループにも属さなかった少数・独立コメント（島-1）を一時的に隠して、主要な話題だけを見やすくします。",
         )
         if exclude_noise:
             non_noise = working_df[working_df["cluster"] != -1].copy()
@@ -1161,6 +1330,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                 width="stretch",
                 on_click=_clear_island_keywords,
                 disabled=has_global_kw,
+                help="すべての島に入力した個別キーワードを一括で消去し、全体キーワードのロックを解除します。",
             )
 
         per_island_dfs = []
@@ -1194,7 +1364,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         per_cluster_keywords=per_cluster_kws,
     )
 
-    # 学習ブーストの算出（全体ON/OFF ＆ 島別個別ON/OFFに連動）
     fb, apply_learning, active_cids = _get_learning_controls()
     comment_boost = compute_learning_comment_boost(
         working_df,
@@ -1211,17 +1380,43 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     tot = max(1, len(working_df))
 
     m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("表示コメント数", f"{len(working_df):,} 件 ({working_df['cluster'].nunique()}島)")
-    m2.metric("ポジティブのみ", f"{pos_n / tot * 100:.1f}% ({pos_n}件)")
-    m3.metric("ネガティブのみ", f"{neg_n / tot * 100:.1f}% ({neg_n}件)")
-    m4.metric("両方（混在）", f"{both_n / tot * 100:.1f}% ({both_n}件)")
-    m5.metric("いずれでもない", f"{neu_n / tot * 100:.1f}% ({neu_n}件)")
+    m1.metric(
+        "表示コメント数",
+        f"{len(working_df):,} 件 ({working_df['cluster'].nunique()}島)",
+        help="現在の絞り込み条件に合致し、下のグラフと表で分析対象になっているコメントの総数と話題グループ数です。",
+    )
+    m2.metric(
+        "ポジティブのみ",
+        f"{pos_n / tot * 100:.1f}% ({pos_n}件)",
+        help="否定や批判を含まず、純粋に称賛・感動・好意を示しているコメントの割合です。",
+    )
+    m3.metric(
+        "ネガティブのみ",
+        f"{neg_n / tot * 100:.1f}% ({neg_n}件)",
+        help="不満・改善要望・批判的な内容が中心になっているコメントの割合です。",
+    )
+    m4.metric(
+        "両方（混在）",
+        f"{both_n / tot * 100:.1f}% ({both_n}件)",
+        help="『演出は最高だけど、課金圧がきつい』のように、良い点と悪い点の両方に触れているコメントの割合です。",
+    )
+    m5.metric(
+        "いずれでもない",
+        f"{neu_n / tot * 100:.1f}% ({neu_n}件)",
+        help="事実の報告・タイムスタンプ共有・短いツッコミなど、強い好意や批判を含まない中立的なコメントの割合です。",
+    )
 
+    # グラフ切替（話題の近さマップ / 反応マップ / 時系列トレンド）
     map_mode = st.radio(
-        "散布図の2軸表示切替",
-        ["🗺️ 話題の近さマップ (UMAP / 言葉が近いほど近くに配置)", "📈 反応マップ (縦軸：いいね数 × 横軸：返信数)"],
+        "メイングラフの表示切替",
+        [
+            "🗺️ 話題の近さマップ (UMAP / 言葉が近いほど近くに配置)",
+            "📈 反応マップ (縦軸：いいね数 × 横軸：返信数)",
+            "📅 時系列トレンド (日別の投稿数・感情推移 ＆ トレンド予測)",
+        ],
         horizontal=True,
         key="scatter_axis_mode",
+        help="『話題の近さマップ』は内容が似たコメントの分布、『反応マップ』はいいねと返信の勢い、『時系列トレンド』は日付ごとの盛り上がり推移を表示します。",
     )
     plot_df, color_map = _build_island_color_map_with_counts(working_df)
     plot_df["いいね数"] = plot_df["like_count"]
@@ -1257,7 +1452,9 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
             yaxis_title=y_label,
             legend_title_text="クラスター (話題の島・件数)",
         )
-    else:
+        fig.update_traces(marker=dict(line=dict(width=1, color="white"), opacity=0.88))
+        st.plotly_chart(fig, width="stretch")
+    elif map_mode.startswith("📈"):
         fig = px.scatter(
             plot_df,
             x="reply_count",
@@ -1279,19 +1476,53 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
             height=480,
         )
         fig.update_layout(
-            xaxis_title="返信数 (Replies)",
-            yaxis_title="いいね数 (Likes)",
+            xaxis_title="返信数 (Replies / 議論の活発さ)",
+            yaxis_title="いいね数 (Likes / 共感の広がり)",
             legend_title_text="クラスター (話題の島・件数)",
         )
-    fig.update_traces(marker=dict(line=dict(width=1, color="white"), opacity=0.88))
-    st.plotly_chart(fig, width="stretch")
+        fig.update_traces(marker=dict(line=dict(width=1, color="white"), opacity=0.88))
+        st.plotly_chart(fig, width="stretch")
+    else:
+        ts_df = build_timeseries_summary(working_df, forecast_days=3)
+        if len(ts_df) == 0:
+            st.info(
+                "📅 現在のデータセットには投稿日時列（`published_at` 等）が含まれていません。"
+                "左サイドバーの **「🧪 返信・時系列付きサンプルで体験」** または **「API 直接取得」** / BigQuery 日時付きデータを使うと、"
+                "日別の投稿数推移・感情トレンド・先3日間のトレンド予測がここに表示されます。"
+            )
+        else:
+            ts_l, ts_r = st.columns(2)
+            with ts_l:
+                fig_ts_cnt = px.line(
+                    ts_df,
+                    x="日付",
+                    y="投稿数",
+                    color="区分",
+                    markers=True,
+                    title="日別コメント投稿数の推移 ＆ 先3日間トレンド予測",
+                    color_discrete_map={"実績": "#1D4ED8", "トレンド予測": "#F97316"},
+                )
+                fig_ts_cnt.update_layout(height=360)
+                st.plotly_chart(fig_ts_cnt, width="stretch")
+            with ts_r:
+                actual_ts = ts_df[ts_df["区分"] == "実績"]
+                fig_ts_sent = px.line(
+                    actual_ts,
+                    x="日付",
+                    y="平均好意度(%)",
+                    markers=True,
+                    title="日別の平均好意度（ポジティブ傾向 %）推移",
+                )
+                fig_ts_sent.update_traces(line_color="#16A34A")
+                fig_ts_sent.update_layout(yaxis_range=[0, 100], height=360)
+                st.plotly_chart(fig_ts_sent, width="stretch")
 
     # 上位エンゲージメントコメント（行クリックで返信3件 ＋ 採用中AI要約列の重複省略 ＋ 学習ブースト連動）
     _, active_model_name, summary_map = get_active_summary_model_and_map(working_df)
     st.subheader("上位エンゲージメントコメント（各島最低1件保証 ＆ 行クリックで返信上位3件）")
     boost_badge = f" ｜ 🧠 **学習ブースト適用中（{len(active_cids)}島の特徴を優先反映）**" if has_active_boost else ""
     st.caption(
-        f"✨ AI要約列の適用モデル: `{active_model_name}`（パネル3で採用が多いモデルへ自動切替）{boost_badge}｜💡 **表の行をクリックすると下に返信上位3件が表示されます**"
+        f"✨ AI要約列の適用モデル: `{active_model_name}`（下のパネル1「AI要約モデルの選考」で採用が多いモデルへ自動切替）{boost_badge}｜💡 **表の行をクリックすると下に返信上位3件が表示されます**"
     )
 
     polarity_filter = st.radio(
@@ -1299,6 +1530,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         ["すべて表示", "ポジティブのみ", "ネガティブのみ", "両方（混在）", "いずれでもない（中立）"],
         horizontal=True,
         key="top_polarity_filter",
+        help="上位コメント表の中から、特定の感情タイプ（例：批判・改善要望だけ、両面評価だけ）に絞って読むことができます。",
     )
     ranked_base = working_df.copy()
     ranked_base["learning_boost"] = comment_boost.values if len(comment_boost) == len(ranked_base) else 0.0
@@ -1309,7 +1541,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         ranked["_sort_key"] = np.log1p(ranked["like_count"].astype(float)) + ranked["learning_boost"].astype(float) * 3.0
         ranked = ranked.sort_values("_sort_key", ascending=False).reset_index(drop=True)
 
-    # 同じ島の2行目以降は AI 要約の重複表示を省略して視認性を確保
     ranked_view = ranked.copy()
     seen_islands: set[str] = set()
     dedup_summaries: list[str] = []
@@ -1332,7 +1563,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         "reply_count": "返信数",
         "polarity_ja": "文脈分類",
         "pos_neg_ratio": "ポジネガ比率 (0〜1)",
-        "learning_boost": "学習ブースト",
+        "learning_boost": "好み一致ボーナス",
         "text": "コメント本文",
         "ai_summary": "✨ AI要約（採用中モデル）",
     }
@@ -1344,8 +1575,14 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         selection_mode="single-row",
         key="top_comments_table",
         column_config={
-            "コメント本文": st.column_config.TextColumn(width="large"),
-            "✨ AI要約（採用中モデル）": st.column_config.TextColumn(width="large"),
+            "島ラベル": st.column_config.TextColumn(help="このコメントが属している話題グループの名前です。"),
+            "いいね数": st.column_config.NumberColumn(help="このコメントが獲得したいいねの数です。"),
+            "返信数": st.column_config.NumberColumn(help="このコメントに付いた返信の数です。"),
+            "文脈分類": st.column_config.TextColumn(help="否定語や逆接（〜だけど）まで踏まえて判定した4つの感情タイプです。"),
+            "ポジネガ比率 (0〜1)": st.column_config.TextColumn(help="コメント内の好意度（ポジ）と批判度（ネガ）をそれぞれ0〜1で数値化したバランスです。"),
+            "好み一致ボーナス": st.column_config.NumberColumn(help="パネル3であなたが注目マークを付けた島と、このコメントの言葉遣いがどれだけ似ているかの加点です。"),
+            "コメント本文": st.column_config.TextColumn(width="large", help="行をクリックすると、このコメント全文と返信上位3件が表のすぐ下に展開されます。"),
+            "✨ AI要約（採用中モデル）": st.column_config.TextColumn(width="large", help="パネル1で採用回数が多いAIモデルによる、この話題グループ全体の要約文です。"),
         },
     )
 
@@ -1363,29 +1600,30 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                     for idx_r, rep in enumerate(replies, start=1):
                         st.markdown(f"- **{idx_r}位** (👍 {int(rep.get('like_count', 0))}) {rep.get('text', '')}")
                 else:
-                    st.caption("※ このコメントには返信データがありません。返信付きの行を選ぶか、左サイドバーの「🧪 返信付きサンプルで体験」でお試しください。")
+                    st.caption("※ このコメントには返信データがありません。返信付きの行を選ぶか、左サイドバーの「🧪 返信・時系列付きサンプルで体験」でお試しください。")
+                st.caption("※ この表示を閉じたいときは、上の表の左端チェックボックスをもう一度クリックして選択解除してください。")
     else:
         st.caption("👆 返信を見たいコメントの行（左端のチェックボックスまたは行内）をクリック／タッチしてください。")
 
-    # 単一パネル管理による 3 統合パネル（操作しても閉じず、手動で閉じた別パネルも復活しない）
+    # 並び替え後の 3 統合パネル（1: AI要約モデル選考 → 2: ベスト引用コメント集 → 3: 注目島発見＆深掘り）
     st.divider()
     with st.expander(
-        "📌 1. 企画書・AI要約用「ベスト引用コメント集」自動作成（PuLP / GA 切替・記憶学習）",
+        "🧪 1. AI要約モデルの選考（ブラインド A/Bテスト ＆ メイン表への自動反映）",
+        expanded=(st.session_state.get("active_main_panel") == "ab"),
+    ):
+        render_ab_inline_section(working_df)
+
+    with st.expander(
+        "📌 2. 企画書・AI要約用「ベスト引用コメント集」自動作成（PuLP / GA 切替・記憶学習）",
         expanded=(st.session_state.get("active_main_panel") == "pulp"),
     ):
         render_pulp_inline_section(working_df, learning_boost=comment_boost if has_active_boost else None)
 
     with st.expander(
-        "🧭 2. 注目島の発見（UCBクリック学習）＆ 島別深掘り（投稿スタイル・会話の流れ）",
+        "🧭 3. 注目島の発見（UCBクリック学習）＆ 島別深掘り（投稿スタイル・会話の流れ）",
         expanded=(st.session_state.get("active_main_panel") == "discover"),
     ):
         render_island_discovery_and_flow_section(working_df)
-
-    with st.expander(
-        "🧪 3. AI要約モデルの選考（ブラインド A/Bテスト ＆ メイン表への自動反映）",
-        expanded=(st.session_state.get("active_main_panel") == "ab"),
-    ):
-        render_ab_inline_section(working_df)
 
     return working_df
 
@@ -1395,7 +1633,7 @@ def main() -> None:
         return
 
     st.title("📊 C109 YouTube / X Analytics & MLOps Studio (SNS分析・AI運用スタジオ)")
-    st.caption("メイン画面 1 枚（島マップ・クリック返信付きランキング・3統合パネル）＋ 万能サイドバーで全分析が完結")
+    st.caption("メイン画面 1 枚（島マップ・時系列・クリック返信付きランキング・3統合パネル）＋ 万能サイドバーで全分析が完結")
 
     render_fast_path_sidebar()
 
