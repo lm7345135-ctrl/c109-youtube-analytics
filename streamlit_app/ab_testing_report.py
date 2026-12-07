@@ -336,29 +336,31 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
 def answer_guide_bot(query: str) -> str:
     q = query.lower()
     if "島" in q or "umap" in q or "クラスター" in q or "散布図" in q or "軸" in q:
-        return "メイン画面では『話題の近さマップ（左右・上下の話題軸名つき）』と『反応マップ（いいね×返信）』を切替できます。上位コメント表の本文にマウスを重ねると返信上位3件がポップアップします。"
+        return "メイン画面では『話題の近さマップ（左右・上下の話題軸名つき）』と『反応マップ（いいね×返信）』を切替できます。上位コメント表の行をクリックすると返信上位3件が表示されます。"
     if "pulp" in q or "遺伝" in q or "最適" in q or "代表" in q or "記憶" in q:
-        return "パネル1「企画用ベスト引用コメント集」では PuLP（厳密・網羅重視）と GA（高速・多様性重視）を切り替えて選出でき、「👍 好みに記憶」で設定を保持できます。"
+        return "パネル1「企画用ベスト引用コメント集」では PuLP（厳密・網羅重視）と GA（高速・多様性重視）を切り替えられ、「👍 好みに記憶」で閲覧セッション中の設定を保持できます。"
+    if "学習" in q or "ucb" in q or "ブースト" in q:
+        return "パネル2で「👍 有用として学習」を押すと、その島と似た特徴の島やコメントに類似ブーストがかかります。全体ON/OFFや島ごとの個別除外で『学習あり vs なし』をいつでも比較できます。"
     if "a/b" in q or "ab" in q or "ベイズ" in q or "要約" in q or "p値" in q:
         return "パネル3「AI要約モデルの選考」で採用回数が多いモデルが、自動でメイン表の『✨ AI要約』列に反映されます。確証度（p値）が0.05未満になると本番切替のGOサインが出ます。"
     if "ペルソナ" in q or "多言語" in q or "海外" in q:
         return "左サイドバーに「💬 ファンペルソナ AI」と「🌏 多言語・文化文脈ナビ」を常設しています。分析画面を見ながらいつでも仮想インタビューや海外スラング解説が使えます。"
     if "レポート" in q or "pdf" in q or "png" in q or "保存" in q or "出力" in q:
         return "左サイドバーの「📥 分析結果の出力・保存」で生成ボタンを押すと、現在の分析状態を Markdown・日本語 PDF・高解像度 PNG（300 DPI）で保存できます。"
-    return "知りたい機能名（例: `2軸の意味` / `記憶学習` / `p値とは` / `ペルソナ` / `PDF`）を入力してください（APIトークン消費ゼロ）。"
+    return "知りたい機能名（例: `2軸の意味` / `学習` / `p値とは` / `ペルソナ` / `PDF`）を入力してください（APIトークン消費ゼロ）。"
 
 
 def _set_qa_quick_query(q_text: str) -> None:
     st.session_state["sb_guide_input"] = q_text
-    st.session_state["exp_open_qa"] = True
+    st.session_state["active_sidebar_panel"] = "qa"
 
 
-def _keep_export_open() -> None:
-    st.session_state["exp_open_export"] = True
+def _set_sidebar_panel(name: str) -> None:
+    st.session_state["active_sidebar_panel"] = name
 
 
-def _keep_ab_open() -> None:
-    st.session_state["exp_open_ab"] = True
+def _set_main_panel_ab() -> None:
+    st.session_state["active_main_panel"] = "ab"
 
 
 def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
@@ -369,13 +371,15 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
     st.sidebar.divider()
     with st.sidebar.expander(
         "📥 分析結果の出力・保存 (MD / PDF / PNG)",
-        expanded=bool(st.session_state.get("exp_open_export", False)),
+        expanded=(st.session_state.get("active_sidebar_panel") == "export"),
     ):
         selected_sections = st.multiselect(
             "Markdown に含める項目",
             REPORT_SECTION_OPTIONS,
             default=REPORT_SECTION_OPTIONS,
             key="sidebar_export_sections",
+            on_change=_set_sidebar_panel,
+            args=("export",),
         )
         portfolio_df = st.session_state.get("latest_pulp_selected")
         report_md = generate_markdown_report(
@@ -389,7 +393,7 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
             data=report_md.encode("utf-8"),
             file_name="c109_analytics_report.md",
             mime="text/markdown",
-            use_container_width=True,
+            width="stretch",
             key="sb_dl_md",
         )
 
@@ -397,8 +401,9 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
             "🔄 現在の分析結果で PDF / PNG を生成",
             key="btn_generate_exports",
             type="primary",
-            use_container_width=True,
-            on_click=_keep_export_open,
+            width="stretch",
+            on_click=_set_sidebar_panel,
+            args=("export",),
         ):
             with st.spinner("PDF ＆ 高解像度 PNG (300DPI) を生成中..."):
                 st.session_state["cached_pdf_bytes"] = generate_pdf_report(df, stats)
@@ -412,7 +417,7 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
                 data=st.session_state["cached_pdf_bytes"],
                 file_name="c109_analytics_report.pdf",
                 mime="application/pdf",
-                use_container_width=True,
+                width="stretch",
                 key="sb_dl_pdf",
             )
             st.download_button(
@@ -420,7 +425,7 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
                 data=st.session_state["cached_png_bytes"],
                 file_name="c109_analytics_300dpi.png",
                 mime="image/png",
-                use_container_width=True,
+                width="stretch",
                 key="sb_dl_png",
             )
         else:
@@ -431,18 +436,24 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
 
     with st.sidebar.expander(
         "❓ 操作ガイド Q&A ボット (無料)",
-        expanded=bool(st.session_state.get("exp_open_qa", False)),
+        expanded=(st.session_state.get("active_sidebar_panel") == "qa"),
     ):
         st.caption("よくある質問（1クリック）:")
         q1, q2, q3 = st.columns(3)
         with q1:
-            st.button("2軸の意味", key="qa_btn_axis", use_container_width=True, on_click=_set_qa_quick_query, args=("2軸の意味は？",))
+            st.button("2軸の意味", key="qa_btn_axis", width="stretch", on_click=_set_qa_quick_query, args=("2軸の意味は？",))
         with q2:
-            st.button("記憶学習", key="qa_btn_mem", use_container_width=True, on_click=_set_qa_quick_query, args=("記憶学習とは？",))
+            st.button("学習影響", key="qa_btn_mem", width="stretch", on_click=_set_qa_quick_query, args=("学習影響とは？",))
         with q3:
-            st.button("p値とは", key="qa_btn_p", use_container_width=True, on_click=_set_qa_quick_query, args=("p値とは？",))
+            st.button("p値とは", key="qa_btn_p", width="stretch", on_click=_set_qa_quick_query, args=("p値とは？",))
 
-        guide_q = st.text_input("または自由に質問を入力", placeholder="例: PDF保存 / ペルソナAI", key="sb_guide_input")
+        guide_q = st.text_input(
+            "または自由に質問を入力",
+            placeholder="例: PDF保存 / ペルソナAI",
+            key="sb_guide_input",
+            on_change=_set_sidebar_panel,
+            args=("qa",),
+        )
         if guide_q.strip():
             st.info(answer_guide_bot(guide_q))
 
@@ -465,10 +476,16 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
     sel_col, rst_col = st.columns([4, 1])
     with sel_col:
         default_idx = st.session_state["ab_pair_idx"] % len(pairs)
-        chosen_topic = st.selectbox("比較採点するクラスター（島）を選択", topic_names, index=default_idx, key="ab_topic_select")
+        chosen_topic = st.selectbox(
+            "比較採点するクラスター（島）を選択",
+            topic_names,
+            index=default_idx,
+            key="ab_topic_select",
+            on_change=_set_main_panel_ab,
+        )
     with rst_col:
         st.write("")
-        if st.button("🔄 採用履歴リセット", key="btn_reset_ab", use_container_width=True, on_click=_keep_ab_open):
+        if st.button("🔄 採用履歴リセット", key="btn_reset_ab", width="stretch", on_click=_set_main_panel_ab):
             st.session_state["ab_logs"] = []
             st.rerun()
 
@@ -477,10 +494,10 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
     c_left, c_right = st.columns(2)
     with c_left:
         st.info(f"**モデル X の要約**\n\n{pair[arm_left]}")
-        vote_left = st.button("モデル X の要約を採用", key="vote_left", type="primary", use_container_width=True, on_click=_keep_ab_open)
+        vote_left = st.button("モデル X の要約を採用", key="vote_left", type="primary", width="stretch", on_click=_set_main_panel_ab)
     with c_right:
         st.info(f"**モデル Y の要約**\n\n{pair[arm_right]}")
-        vote_right = st.button("モデル Y の要約を採用", key="vote_right", type="primary", use_container_width=True, on_click=_keep_ab_open)
+        vote_right = st.button("モデル Y の要約を採用", key="vote_right", type="primary", width="stretch", on_click=_set_main_panel_ab)
 
     if vote_left or vote_right:
         winner = arm_left if vote_left else arm_right
@@ -505,7 +522,6 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
     m2.metric("Gemini (商用AI) 採用回数", f"{stats['gemini_wins']} 回")
     m3.metric("実力差の判定", stats["verdict_ja"])
 
-    # 紛らわしさを解消した 2 指標（リード率 vs 確証度）＋ GO/待機サイン
     with st.expander("🚦 AI切替のGO / 待機サイン（リード率 ＆ 統計的確証度）を見る", expanded=False):
         st.info(f"**🚦 運用おすすめアクション:** {stats['action_guide']}")
 

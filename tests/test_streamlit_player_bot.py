@@ -326,3 +326,42 @@ def test_hover_popup_html_and_stage_top3():
 
     top3 = app.select_stage_representative_top3(sample_df, ["演出", "ライブ"], top_n=3)
     assert len(top3) == 3
+
+def test_ucb_learning_similarity_boost_and_toggles():
+    """学習した島と似た特徴の島に類似ブーストが波及し、全体OFF・個別除外で無効化できること"""
+    if str(APP_DIR) not in sys.path:
+        sys.path.insert(0, str(APP_DIR))
+    import pandas as pd
+    from optimizers import compute_learning_comment_boost, recommend_islands_bayesian
+
+    df = pd.DataFrame(
+        {
+            "cluster": [0, 0, 1, 1, 2, 2],
+            "cluster_label": ["島0: ライブ演出", "島0: ライブ演出", "島1: ライブ照明", "島1: ライブ照明", "島2: ガチャ課金", "島2: ガチャ課金"],
+            "like_count": [100, 90, 100, 90, 100, 90],
+            "reply_count": [1, 1, 1, 1, 1, 1],
+            "sentiment": [0.8, 0.8, 0.8, 0.8, 0.3, 0.3],
+            "text": [
+                "ライブ演出とカメラワークが最高",
+                "ライブ演出で鳥肌が立った",
+                "ライブ照明とカメラワークが最高",
+                "ライブ照明の演出がすごい",
+                "ガチャ課金圧がきつい",
+                "天井まで回して爆死した",
+            ],
+        }
+    )
+    fb = {0: {"clicks": 2, "reward_sum": 3.0}}
+
+    on_df = recommend_islands_bayesian(df, island_feedback=fb, apply_learning=True, active_feedback_clusters=[0])
+    off_df = recommend_islands_bayesian(df, island_feedback=fb, apply_learning=False, active_feedback_clusters=[0])
+    excl_df = recommend_islands_bayesian(df, island_feedback=fb, apply_learning=True, active_feedback_clusters=[])
+
+    sim_c1 = float(on_df[on_df["cluster"] == 1]["類似ブースト"].iloc[0])
+    sim_c2 = float(on_df[on_df["cluster"] == 2]["類似ブースト"].iloc[0])
+    assert sim_c1 > sim_c2
+    assert float(off_df["類似ブースト"].max()) == 0.0
+    assert float(excl_df["類似ブースト"].max()) == 0.0
+
+    boost_s = compute_learning_comment_boost(df, island_feedback=fb, apply_learning=True, active_feedback_clusters=[0])
+    assert float(boost_s.iloc[2]) > float(boost_s.iloc[4])
