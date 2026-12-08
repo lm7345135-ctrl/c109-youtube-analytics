@@ -1600,12 +1600,12 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                     for idx_r, rep in enumerate(replies, start=1):
                         st.markdown(f"- **{idx_r}位** (👍 {int(rep.get('like_count', 0))}) {rep.get('text', '')}")
                 else:
-                    st.caption("※ このコメントには返信データがありません。返信付きの行を選ぶか、左サイドバーの「🧪 返信・時系列付きサンプルで体験」でお試しください。")
+                    st.caption("※ このコメントには返信データがありません。返信付きの行を選ぶか、左サイドバーの「🧪 返信・期間フィルタ付きサンプルで体験」でお試しください。")
                 st.caption("※ この表示を閉じたいときは、上の表の左端チェックボックスをもう一度クリックして選択解除してください。")
     else:
         st.caption("👆 返信を見たいコメントの行（左端のチェックボックスまたは行内）をクリック／タッチしてください。")
 
-    # 並び替え後の 3 統合パネル（1: AI要約モデル選考 → 2: ベスト引用コメント集 → 3: 注目島発見＆深掘り）
+    # 3 統合パネル（1: AI要約モデル選考 → 2: ベスト引用コメント集 → 3: 注目島発見＆深掘り）
     st.divider()
     with st.expander(
         "🧪 1. AI要約モデルの選考（ブラインド A/Bテスト ＆ メイン表への自動反映）",
@@ -1633,7 +1633,7 @@ def main() -> None:
         return
 
     st.title("📊 C109 YouTube / X Analytics & MLOps Studio (SNS分析・AI運用スタジオ)")
-    st.caption("メイン画面 1 枚（島マップ・時系列・クリック返信付きランキング・3統合パネル）＋ 万能サイドバーで全分析が完結")
+    st.caption("メイン画面 1 枚（島マップ・期間フィルタ・クリック返信付きランキング・3統合パネル）＋ 万能サイドバーで全分析が完結")
 
     render_fast_path_sidebar()
 

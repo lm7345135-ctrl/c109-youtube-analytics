@@ -93,11 +93,12 @@ def test_qa_player_bot_full_journey():
     assert not at.exception, f"初期起動で例外発生: {at.exception}"
 
     # 選出バランス記憶学習ボタンのテスト
+    before_saved = int(at.session_state["portfolio_pref"]["saved_count"])
     pref_btns = [b for b in at.button if b.key == "btn_save_portfolio_pref"]
     assert len(pref_btns) == 1
     pref_btns[0].click().run()
     assert not at.exception
-    assert at.session_state["portfolio_pref"]["saved_count"] == 1
+    assert at.session_state["portfolio_pref"]["saved_count"] == before_saved + 1
 
     # UCB クリック学習ボタンのテスト
     fb_btns = [b for b in at.button if b.key == "btn_island_feedback"]
