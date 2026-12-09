@@ -23,7 +23,7 @@ import matplotlib.pyplot as plt
 
 FALLBACK_BLIND_PAIRS = [
     {
-        "topic": "サンプル島: ライブ・演出共感",
+        "topic": "クラスター1: ライブ・演出共感",
         "qlora_local": "終盤の演出とBGMの切り替わりに対し、ファンからの強い共感が集中しています（根拠: [SAMPLE_01]）。",
         "gemini_api": "演出と音楽のシンクロが高く評価されており、特にクライマックスが感情のピークを形成しています（根拠: [SAMPLE_01]）。",
     }
@@ -56,7 +56,8 @@ def build_dynamic_blind_pairs(df: pd.DataFrame) -> list[dict[str, str]]:
     for cid, grp in df.groupby("cluster"):
         if len(grp) == 0:
             continue
-        label = str(grp["cluster_label"].iloc[0]) if "cluster_label" in grp.columns else f"島{cid}"
+        default_lbl = "その他（類似度閾値未満）" if int(cid) == -1 else f"クラスター{int(cid) + 1}"
+        label = str(grp["cluster_label"].iloc[0]) if "cluster_label" in grp.columns else default_lbl
         top = grp.sort_values("like_count", ascending=False).head(2)
         t1 = str(top.iloc[0]["text"]).replace("\n", " ")[:48]
         id1 = str(top.iloc[0].get("comment_id", f"C{cid}_0"))
@@ -69,7 +70,7 @@ def build_dynamic_blind_pairs(df: pd.DataFrame) -> list[dict[str, str]]:
             f"好意反応 {pos_pct:.0f}%・批判反応 {neg_pct:.0f}% の分布となっています（根拠: [{id1}]）。"
         )
         gemini_summary = (
-            f"対象クラスター「{label}」のコメント群（{len(grp)}件）を要約すると、"
+            f"対象「{label}」のコメント群（{len(grp)}件）を要約すると、"
             f"『{t1}』といった高エンゲージメント投稿が議論の中心であり、全体として好意比率 {pos_pct:.0f}% が優勢です（根拠: [{id1}]）。"
         )
         pairs.append({"topic": label, "qlora_local": qlora_summary, "gemini_api": gemini_summary})
@@ -195,7 +196,7 @@ def generate_markdown_report(
         top_comments = df.sort_values("like_count", ascending=False).head(5)
         lines.extend(
             [
-                "## 1. コメントの島（全体サマリー・上位コメント）",
+                "## 1. クラスター全体サマリー・上位コメント",
                 f"- 対象コメント総数: **{len(df):,} 件**",
                 f"- 抽出クラスター数: **{df['cluster'].nunique() if len(df) else 0}**",
                 f"- ポジティブコメントのみ: **{pos_rate:.1f}%** / ネガティブコメントのみ: **{neg_rate:.1f}%** / 両方（混在）: **{both_rate:.1f}%**",
@@ -204,7 +205,7 @@ def generate_markdown_report(
             ]
         )
         for _, row in top_comments.iterrows():
-            label = row.get("cluster_label", f"島{row.get('cluster', 0)}")
+            label = row.get("cluster_label", f"クラスター{int(row.get('cluster', 0)) + 1}")
             lines.append(f"- [{label}] (👍 {int(row['like_count'])}) {row['text']}")
         lines.append("")
 
@@ -250,11 +251,12 @@ def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
         sub = df[df["cluster"] == cid]
         sizes = np.clip(sub["like_count"].to_numpy(dtype=float) * 0.4 + 25.0, 25.0, 260.0)
         color = "#B0B7C3" if int(cid) == -1 else palette[idx % len(palette)]
+        lbl = f"Other (n={len(sub)})" if int(cid) == -1 else f"Cluster {int(cid) + 1} (n={len(sub)})"
         ax0.scatter(
             sub["umap_x"], sub["umap_y"], s=sizes, alpha=0.82, color=color,
-            label=f"Cluster {cid} (n={len(sub)})", edgecolors="white", linewidths=0.5,
+            label=lbl, edgecolors="white", linewidths=0.5,
         )
-    ax0.set_title("Comment Island Map (2D Projection x Likes)", fontsize=11, fontweight="bold")
+    ax0.set_title("Comment Cluster Map (2D Projection x Likes)", fontsize=11, fontweight="bold")
     ax0.set_xlabel("Axis 1")
     ax0.set_ylabel("Axis 2")
     ax0.grid(True, linestyle="--", alpha=0.3)
@@ -318,7 +320,7 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
     draw_line(f"・カイ二乗 p 値: {ab_stats['chi2_p_value']} / 厳密二項 p 値: {ab_stats['binom_p_value']}", step=22)
     draw_line("3. 上位エンゲージメントコメント（Top 5）", size=12, step=18)
     for idx, (_, row) in enumerate(df.sort_values("like_count", ascending=False).head(5).iterrows(), start=1):
-        label = str(row.get("cluster_label", f"島{row.get('cluster', 0)}"))
+        label = str(row.get("cluster_label", f"クラスター{int(row.get('cluster', 0)) + 1}"))
         snippet = str(row["text"]).replace("\n", " ")[:44]
         draw_line(f"{idx}. [{label}] (いいね:{int(row['like_count'])}) {snippet}", size=9, step=15)
 
@@ -329,11 +331,11 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
 def answer_guide_bot(query: str) -> str:
     q = query.lower()
     if "島" in q or "umap" in q or "クラスター" in q or "散布図" in q or "軸" in q:
-        return "メイン画面では『話題の近さマップ』と『反応マップ』を切替できます。上位コメント表の行をクリックすると返信上位3件とAI要約全文が表示されます。"
+        return "メイン画面では『話題の近さマップ』と『反応マップ』を切替できます。上位コメント表の行をクリックすると返信上位3件とクラスター内容のAI要約全文が表示されます。"
     if "pulp" in q or "遺伝" in q or "最適" in q or "代表" in q or "記憶" in q or "推薦" in q:
         return "パネル2で代表コメントの選出条件（PuLP/GA）とコメント推薦機能の学習をまとめて調整できます。好みを記憶すると次回以降もデフォルト適用されます。"
     if "a/b" in q or "ab" in q or "ベイズ" in q or "要約" in q or "p値" in q or "料金" in q:
-        return "パネル1で採用回数が多いモデルが自動でメイン表の『AI要約』列に反映されます。無料枠・ローカル処理のため課金は発生しません。"
+        return "パネル1で採用回数が多いモデルが自動でメイン表の『クラスター内容のAI要約モデル』列へ反映されます。無料枠・ローカル処理のため課金は発生しません。"
     if "ペルソナ" in q or "多言語" in q or "海外" in q:
         return "左サイドバーの「ファンペルソナ AI」と「多言語・文化文脈ナビ」から、仮想インタビューや海外スラング解説を無料で利用できます。"
     if "レポート" in q or "pdf" in q or "png" in q or "保存" in q or "プレビュー" in q:
@@ -471,13 +473,13 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
 
 
 def render_ab_inline_section(df: pd.DataFrame) -> None:
-    """パネル①：AI要約モデルの選考（通常は実名表示、トグルONでブラインド比較へ即切替）"""
+    """パネル①：AI要約モデルの選考"""
     _init_ab_state()
     service_url = st.session_state.get("cloud_run_url", "")
     id_token = st.session_state.get("cloud_run_token", "")
 
     _, active_name, _ = get_active_summary_model_and_map(df)
-    st.info(f"✨ **下記で採用回数が多い方が自動でメイン表の『AI要約』列へ切り替わります**（現在適用中: `{active_name}`）")
+    st.info(f"✨ **下記で採用回数が多い方が自動でメイン表の『クラスター内容のAI要約モデル』列へ切り替わります**（現在適用中: `{active_name}`）")
     st.caption("💰 **料金について：** QLoRA（独自軽量AI）は無料・ローカル処理、Gemini も無料枠／ローカル代替で動作するため、この画面を使っても**利用者に課金は一切発生しません**。")
 
     blind_mode = st.toggle(
@@ -547,7 +549,6 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
     m2.metric("Gemini採用回数", f"{stats['gemini_wins']} 回")
     m3.metric("実力差の判定", stats["verdict_ja"])
 
-    # 折り畳み解除：常時表示の「モデル切替サイン」カード
     with st.container(border=True):
         st.markdown("**🚦 モデル切替サイン（リード率 ＆ 統計的確証度）**")
         st.info(f"**運用おすすめアクション:** {stats['action_guide']}")

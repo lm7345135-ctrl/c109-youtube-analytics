@@ -12,11 +12,13 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 POS_LEXICON = {
-    "最高": 1.0, "神": 1.0, "鳥肌": 1.0, "泣いた": 0.9, "泣く": 0.8, "感動": 0.9,
-    "好き": 0.8, "大好き": 1.0, "可愛い": 0.8, "かわいい": 0.8, "美しい": 0.9, "尊い": 1.0,
-    "素晴らしい": 0.9, "すごい": 0.8, "凄い": 0.8, "熱い": 0.7, "楽しい": 0.8, "天才": 0.9,
-    "つよい": 0.7, "強い": 0.6, "ありがとう": 0.8, "感謝": 0.8, "優勝": 0.8, "神回": 1.0,
-    "雅": 0.8, "エモい": 0.8, "良き": 0.7, "良い": 0.7, "いい": 0.5, "ナイス": 0.7,
+    "最高": 1.0, "神": 1.0, "神回": 1.0, "神曲": 1.0, "鳥肌": 1.0, "泣いた": 0.9, "泣く": 0.8, "泣ける": 0.8,
+    "感動": 0.9, "好き": 0.8, "大好き": 1.0, "すこ": 0.8, "可愛い": 0.8, "かわいい": 0.8, "美しい": 0.9, "綺麗": 0.8,
+    "尊い": 1.0, "素晴らしい": 0.9, "すごい": 0.8, "凄い": 0.8, "熱い": 0.7, "楽しい": 0.8, "楽しみ": 0.8,
+    "面白い": 0.8, "面白": 0.7, "天才": 0.9, "つよい": 0.7, "強い": 0.6, "ありがとう": 0.8, "感謝": 0.8,
+    "優勝": 0.8, "雅": 0.8, "エモい": 0.8, "良き": 0.7, "良い": 0.7, "良かった": 0.8, "よかった": 0.8,
+    "嬉しい": 0.8, "うれしい": 0.8, "期待": 0.4, "応援": 0.8, "おめでとう": 0.9, "心地よい": 0.8, "名曲": 0.9,
+    "いい": 0.5, "ナイス": 0.7, "草": 0.5, "ww": 0.5, "笑": 0.5, "素敵": 0.8, "かっこいい": 0.8, "カッコいい": 0.8,
     "chills": 1.0, "amazing": 0.9, "love": 0.9, "best": 0.9, "great": 0.8, "next level": 1.0,
     "미쳤": 0.9, "소름": 1.0, "레전드": 1.0, "太神": 1.0,
 }
@@ -24,9 +26,10 @@ POS_LEXICON = {
 NEG_LEXICON = {
     "最悪": 1.0, "ひどい": 0.9, "酷い": 0.9, "ゴミ": 1.0, "クソ": 1.0, "改悪": 1.0,
     "不満": 0.8, "残念": 0.7, "微妙": 0.6, "つまらない": 0.9, "飽きた": 0.7, "炎上": 0.9,
-    "バグ": 0.7, "きつい": 0.7, "辛い": 0.6, "無理": 0.7, "嫌い": 0.9, "やめて": 0.7,
-    "寒い": 0.6, "劣化": 0.9, "課金圧": 0.8, "天井": 0.5, "爆死": 0.8, "重い": 0.5,
+    "バグ": 0.7, "きつい": 0.7, "キツい": 0.7, "辛い": 0.6, "つらい": 0.6, "しんどい": 0.7, "無理": 0.7,
+    "嫌い": 0.9, "やめて": 0.7, "寒い": 0.6, "劣化": 0.9, "課金圧": 0.8, "天井": 0.5, "爆死": 0.8, "重い": 0.5,
     "悪い": 0.8, "ダメ": 0.7, "駄目": 0.7, "詐欺": 1.0, "終わってる": 0.9, "オワコン": 0.9,
+    "渋い": 0.7, "萎え": 0.8, "不安": 0.6, "心配": 0.5, "改善して": 0.7, "めんどい": 0.6, "怖い": 0.5,
     "bad": 0.8, "worst": 1.0, "hate": 1.0, "terrible": 0.9, "boring": 0.8, "disappointed": 0.8,
 }
 
@@ -171,7 +174,7 @@ def apply_keyword_island_labels(
     global_keywords: list[str] | None = None,
     per_cluster_keywords: dict[int, list[str]] | None = None,
 ) -> pd.DataFrame:
-    """入力キーワードがある場合は「島X: KW1・KW2・KW3」形式で優先表示し、未入力時は頻出語を表示"""
+    """表示ラベルを『クラスター1: KW1・KW2・KW3』形式（1始まり）に統一する"""
     out = df.copy()
     if len(out) == 0 or "cluster" not in out.columns:
         return out
@@ -187,41 +190,55 @@ def apply_keyword_island_labels(
 
         if cid_int == -1:
             if active_kws:
-                label_map[cid_int] = f"島-1: {'・'.join(active_kws[:3])}（独立・その他）"
+                label_map[cid_int] = f"その他: {'・'.join(active_kws[:3])}（類似度未満）"
             else:
-                label_map[cid_int] = "島-1: 独立・その他（類似度閾値未満）"
+                label_map[cid_int] = "その他（類似度閾値未満）"
         else:
+            disp_num = cid_int + 1
             if active_kws:
-                label_map[cid_int] = f"島{cid_int}: {'・'.join(active_kws[:3])}"
+                label_map[cid_int] = f"クラスター{disp_num}: {'・'.join(active_kws[:3])}"
             else:
                 kw = _top_keyword_label(grp["text"].tolist())
-                label_map[cid_int] = f"島{cid_int}: {kw}"
+                label_map[cid_int] = f"クラスター{disp_num}: {kw}"
 
     out["cluster_label"] = out["cluster"].map(label_map)
     return out
 
 
-def _summarize_axis_pole_sentence(sub_df: pd.DataFrame, fallback_topic: str) -> str:
-    """散布図の端にあるコメント群から、10〜18字程度の自然な日本語フレーズを生成"""
+def _extract_contrasting_keywords(df_a: pd.DataFrame, df_b: pd.DataFrame) -> tuple[list[str], list[str]]:
+    """両端（左vs右 / 下vs上）で共通して出る単語を徹底除外し、片方だけに特徴的な語を抽出"""
+    kws_a = extract_stage_keywords(df_a["text"].astype(str).tolist(), top_n=12)
+    kws_b = extract_stage_keywords(df_b["text"].astype(str).tolist(), top_n=12)
+    shared = set(kws_a) & set(kws_b)
+    uniq_a = [w for w in kws_a if w not in shared][:2]
+    uniq_b = [w for w in kws_b if w not in shared][:2]
+    return uniq_a, uniq_b
+
+
+def _describe_pole_specifically(sub_df: pd.DataFrame, uniq_kws: list[str], role_hint: str) -> str:
+    """片側の端の特徴（固有キーワード＋文章の長さ・感情の性質）から具体的な日本語フレーズを生成"""
     if len(sub_df) == 0:
-        return f"{fallback_topic}に関する声"
+        return f"{role_hint}の声"
 
-    kws = extract_stage_keywords(sub_df["text"].astype(str).tolist(), top_n=2)
-    kw_phrase = "や".join(kws) if len(kws) >= 2 else (kws[0] if kws else fallback_topic)
-
-    pos_rate = float((sub_df["polarity"] == "positive").mean()) if "polarity" in sub_df.columns else 0.5
+    avg_len = float(sub_df["text"].astype(str).str.len().mean())
+    pos_rate = float((sub_df["polarity"] == "positive").mean()) if "polarity" in sub_df.columns else 0.0
     neg_rate = float((sub_df["polarity"] == "negative").mean()) if "polarity" in sub_df.columns else 0.0
     both_rate = float((sub_df["polarity"] == "both").mean()) if "polarity" in sub_df.columns else 0.0
 
-    if neg_rate >= 0.30 or both_rate >= 0.25:
-        return f"{kw_phrase}への不満や改善議論"
-    if pos_rate >= 0.45:
-        return f"{kw_phrase}を称賛・感動する声"
-    return f"{kw_phrase}について語る声"
+    kw_str = "・".join(uniq_kws[:2]) if uniq_kws else ""
+
+    if neg_rate >= 0.25 or both_rate >= 0.20:
+        return f"{kw_str}への要望や課題を議論する声" if kw_str else "課題や改善点を議論する声"
+    if avg_len >= 42:
+        return f"{kw_str}を詳しく考察・解説する長文の声" if kw_str else "演出や背景を詳しく考察する長文の声"
+    if pos_rate >= 0.40:
+        return f"{kw_str}の良さに感動・称賛する声" if kw_str else "見どころに感動・称賛する声"
+    if kw_str:
+        return f"{kw_str}に反応するライトな感想の声"
+    return f"{role_hint}の感想の声"
 
 
 def _try_gemini_axis_phrase(left_samples: list[str], right_samples: list[str]) -> tuple[str, str] | None:
-    """GEMINI_API_KEY が設定されている場合のみ、両端の代表コメントから短い文章調ラベルを生成"""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         return None
@@ -230,7 +247,7 @@ def _try_gemini_axis_phrase(left_samples: list[str], right_samples: list[str]) -
 
         client = genai.Client(api_key=api_key)
         prompt = (
-            "以下のSNSコメント群Aと群Bの違いが一目で分かるように、それぞれ12〜18文字の自然な日本語フレーズ（体言止め）で要約してください。\n"
+            "以下のSNSコメント群Aと群Bの対比が一目で分かるように、同じ単語や語尾を繰り返さず、それぞれ12〜18文字の具体的な日本語フレーズにしてください。\n"
             "出力は必ずJSON形式 {\"a\": \"...\", \"b\": \"...\"} のみにしてください。\n"
             f"群A: {left_samples[:3]}\n"
             f"群B: {right_samples[:3]}"
@@ -240,9 +257,9 @@ def _try_gemini_axis_phrase(left_samples: list[str], right_samples: list[str]) -
         m = re.search(r"\{.*\}", raw, re.DOTALL)
         if m:
             obj = json.loads(m.group(0))
-            a_txt = str(obj.get("a", "")).strip()[:22]
-            b_txt = str(obj.get("b", "")).strip()[:22]
-            if a_txt and b_txt:
+            a_txt = str(obj.get("a", "")).strip()[:20]
+            b_txt = str(obj.get("b", "")).strip()[:20]
+            if a_txt and b_txt and a_txt != b_txt:
                 return a_txt, b_txt
     except Exception:
         return None
@@ -251,13 +268,13 @@ def _try_gemini_axis_phrase(left_samples: list[str], right_samples: list[str]) -
 
 def describe_umap_axes(df: pd.DataFrame) -> tuple[str, str]:
     """
-    UMAP 散布図の横軸・縦軸について、両端のコメント群の特徴から
-    初心者でもイメージしやすい文章調の軸ラベル（各方向15〜20字前後）を生成する。
+    UMAP 散布図の横軸・縦軸について、両端で同じ表現が被らない具体的な対比ラベルを生成する。
+    縦軸はグラフタイトルと被らないよう改行（<br>）を入れる。
     """
     if len(df) < 4 or not {"umap_x", "umap_y", "text"}.issubset(df.columns):
         return (
-            "横軸（左：主な感想や反応 ⇔ 右：別の視点からの議論）",
-            "縦軸（下：ライトな短文反応 ⇔ 上：具体的な考察や感想）",
+            "横軸（左：演出や場面への感動の声 ⇔ 右：システムや仕様を議論する声）",
+            "縦軸（下：短いリアクションの声<br>⇔ 上：具体的な考察・長文の声）",
         )
 
     q25_x, q75_x = df["umap_x"].quantile(0.25), df["umap_x"].quantile(0.75)
@@ -272,24 +289,29 @@ def describe_umap_axes(df: pd.DataFrame) -> tuple[str, str]:
     if ai_x:
         x_left, x_right = ai_x
     else:
-        x_left = _summarize_axis_pole_sentence(left_df, "演出や感想")
-        x_right = _summarize_axis_pole_sentence(right_df, "別の話題")
+        uniq_l, uniq_r = _extract_contrasting_keywords(left_df, right_df)
+        x_left = _describe_pole_specifically(left_df, uniq_l, "場面への共感")
+        x_right = _describe_pole_specifically(right_df, uniq_r, "別テーマへの議論")
+        if x_left == x_right:
+            x_right = "別の視点から話題を広げる声"
 
     ai_y = _try_gemini_axis_phrase(bot_df["text"].astype(str).tolist(), top_df["text"].astype(str).tolist())
     if ai_y:
         y_bot, y_top = ai_y
     else:
-        y_bot = _summarize_axis_pole_sentence(bot_df, "日常的な反応")
-        y_top = _summarize_axis_pole_sentence(top_df, "具体的な考察")
+        uniq_b, uniq_t = _extract_contrasting_keywords(bot_df, top_df)
+        y_bot = _describe_pole_specifically(bot_df, uniq_b, "テンポの良い短文反応")
+        y_top = _describe_pole_specifically(top_df, uniq_t, "具体的な感想・考察")
+        if y_bot == y_top:
+            y_top = "より詳しく背景を語る長文の声"
 
     return (
         f"横軸（左：{x_left} ⇔ 右：{x_right}）",
-        f"縦軸（下：{y_bot} ⇔ 上：{y_top}）",
+        f"縦軸（下：{y_bot}<br>⇔ 上：{y_top}）",
     )
 
 
 def extract_datetime_series(df: pd.DataFrame) -> tuple[pd.Series | None, str | None]:
-    """DataFrame から有効な日時列（BigQuery / YouTube / X の投稿日時）を自動検出して datetime Series を返す"""
     if len(df) == 0:
         return None, None
     for col in DATETIME_CANDIDATE_COLS:
@@ -305,9 +327,6 @@ def extract_datetime_series(df: pd.DataFrame) -> tuple[pd.Series | None, str | N
 
 
 def build_timeseries_summary(df: pd.DataFrame, forecast_days: int = 3) -> pd.DataFrame:
-    """
-    日別の投稿数・いいね合計・平均好意度（%）と、簡易トレンド予測（実績＋先3日）を算出する。
-    """
     dt_series, _ = extract_datetime_series(df)
     if dt_series is None:
         return pd.DataFrame()
@@ -332,7 +351,6 @@ def build_timeseries_summary(df: pd.DataFrame, forecast_days: int = 3) -> pd.Dat
     daily["平均好意度(%)"] = (daily["平均好意度"].fillna(0.5) * 100.0).round(1)
     daily["区分"] = "実績"
 
-    # 3日以上のデータがあれば線形トレンド予測を付与（Prophet代替の軽量・無料予測）
     if len(daily) >= 3 and forecast_days > 0:
         x = np.arange(len(daily), dtype=float)
         y = daily["投稿数"].to_numpy(dtype=float)
@@ -361,7 +379,6 @@ def recluster_with_constraints(
     n_clusters: int = 5,
     min_similarity: float = 0.05,
 ) -> pd.DataFrame:
-    """事前条件で絞り込まれたデータに対し、クラスター数とコサイン類似度閾値を一律適用して動的再クラスタリング"""
     out = df.copy().reset_index(drop=True)
     n = len(out)
     if n == 0:
@@ -372,7 +389,7 @@ def recluster_with_constraints(
         out["umap_y"] = np.zeros(n, dtype=float)
         out["cluster"] = 0
         out["context_similarity"] = 1.0
-        out["cluster_label"] = "島0: 少量トピック"
+        out["cluster_label"] = "クラスター1: 少量トピック"
         return out
 
     texts = out["text"].astype(str).tolist()
@@ -409,7 +426,6 @@ def recluster_with_constraints(
 
 
 def select_top_comments_balanced(df: pd.DataFrame, top_n: int = 15) -> pd.DataFrame:
-    """上位エンゲージメントコメント抽出において、各クラスター（島）から最低1件以上を必ず含めて返す"""
     if len(df) == 0:
         return df.copy()
     if "cluster" not in df.columns:
@@ -430,7 +446,6 @@ def select_top_comments_balanced(df: pd.DataFrame, top_n: int = 15) -> pd.DataFr
 
 
 def parse_top_replies(raw_replies: Any, max_n: int = 3) -> list[dict[str, Any]]:
-    """top_replies 列（JSON文字列またはリスト）からいいね数上位3件の返信を抽出"""
     if raw_replies is None or (isinstance(raw_replies, float) and np.isnan(raw_replies)):
         return []
     items: list[dict[str, Any]] = []
@@ -449,7 +464,6 @@ def parse_top_replies(raw_replies: Any, max_n: int = 3) -> list[dict[str, Any]]:
 
 
 def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
-    """文字数・感嘆符/絵文字・タイムスタンプ・返信数・文脈極性に基づき投稿スタイルを客観分類"""
     out = df.copy()
     if len(out) == 0:
         out["posting_style"] = []

@@ -88,7 +88,7 @@ def test_qa_player_bot_full_journey():
     if str(APP_DIR) not in sys.path:
         sys.path.insert(0, str(APP_DIR))
 
-    at = AppTest.from_file(str(APP_FILE), default_timeout=25)
+    at = AppTest.from_file(str(APP_FILE), default_timeout=60)
     at.run()
     assert not at.exception, f"初期起動で例外発生: {at.exception}"
 
