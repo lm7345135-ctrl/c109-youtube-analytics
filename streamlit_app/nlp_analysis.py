@@ -55,15 +55,11 @@ DATETIME_CANDIDATE_COLS = (
 
 
 def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
-    """文脈精査型ポジネガ診断（否定反転・逆接・強意語・SNSスラング対応）"""
     s = str(text).strip()
     if not s:
         return {
-            "pos_score": 0.0,
-            "neg_score": 0.0,
-            "sentiment": 0.5,
-            "polarity": "neutral",
-            "pos_neg_ratio": "ポジ 0.00 : ネガ 0.00",
+            "pos_score": 0.0, "neg_score": 0.0, "sentiment": 0.5,
+            "polarity": "neutral", "pos_neg_ratio": "ポジ 0.00 : ネガ 0.00",
         }
 
     clauses = [s]
@@ -101,7 +97,7 @@ def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
                 else:
                     neg_total += val * w * boost
 
-    if pos_total > neg_total and ("!" in s or "！" in s or "👏" in s or "❤" in s or "✨" in s):
+    if pos_total > neg_total and ("!" in s or "！" in s):
         pos_total += 0.25
     if pos_total == 0.0 and neg_total == 0.0 and likes >= 50:
         pos_total += 0.30
@@ -129,7 +125,6 @@ def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
 
 
 def enrich_sentiment_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """DataFrame に pos_score / neg_score / polarity / polarity_ja / pos_neg_ratio / sentiment を付与"""
     out = df.copy()
     if len(out) == 0:
         for col in ("pos_score", "neg_score", "polarity", "polarity_ja", "pos_neg_ratio"):
@@ -153,7 +148,6 @@ def enrich_sentiment_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def extract_stage_keywords(texts: list[str], top_n: int = 4) -> list[str]:
-    """コメント群から頻出キーワード（会話傾向ワード）を抽出"""
     tokens = []
     for t in texts:
         tokens.extend(re.findall(r"[ァ-ヶー]{2,}|[一-龥]{2,}|[A-Za-z]{4,}", str(t)))
@@ -169,12 +163,19 @@ def _top_keyword_label(texts: list[str]) -> str:
     return "・".join(kws) if kws else "一般トピック"
 
 
+def sort_cluster_ids_special_last(cluster_ids: list[int]) -> list[int]:
+    """通常クラスターを昇順、特殊クラスター（-1）を末尾に並べる"""
+    normal = sorted(int(c) for c in cluster_ids if int(c) != -1)
+    special = [int(c) for c in cluster_ids if int(c) == -1]
+    return normal + special
+
+
 def apply_keyword_island_labels(
     df: pd.DataFrame,
     global_keywords: list[str] | None = None,
     per_cluster_keywords: dict[int, list[str]] | None = None,
 ) -> pd.DataFrame:
-    """表示ラベルを『クラスター1: KW1・KW2・KW3』形式（1始まり）に統一する"""
+    """表示ラベルを『クラスター1: KW1・KW2・KW3』形式（-1は『特殊クラスター（類似度閾値未満）』）に統一する"""
     out = df.copy()
     if len(out) == 0 or "cluster" not in out.columns:
         return out
@@ -190,9 +191,9 @@ def apply_keyword_island_labels(
 
         if cid_int == -1:
             if active_kws:
-                label_map[cid_int] = f"その他: {'・'.join(active_kws[:3])}（類似度未満）"
+                label_map[cid_int] = f"特殊クラスター（類似度閾値未満）: {'・'.join(active_kws[:3])}"
             else:
-                label_map[cid_int] = "その他（類似度閾値未満）"
+                label_map[cid_int] = "特殊クラスター（類似度閾値未満）"
         else:
             disp_num = cid_int + 1
             if active_kws:
@@ -206,7 +207,6 @@ def apply_keyword_island_labels(
 
 
 def _extract_contrasting_keywords(df_a: pd.DataFrame, df_b: pd.DataFrame) -> tuple[list[str], list[str]]:
-    """両端（左vs右 / 下vs上）で共通して出る単語を徹底除外し、片方だけに特徴的な語を抽出"""
     kws_a = extract_stage_keywords(df_a["text"].astype(str).tolist(), top_n=12)
     kws_b = extract_stage_keywords(df_b["text"].astype(str).tolist(), top_n=12)
     shared = set(kws_a) & set(kws_b)
@@ -216,7 +216,6 @@ def _extract_contrasting_keywords(df_a: pd.DataFrame, df_b: pd.DataFrame) -> tup
 
 
 def _describe_pole_specifically(sub_df: pd.DataFrame, uniq_kws: list[str], role_hint: str) -> str:
-    """片側の端の特徴（固有キーワード＋文章の長さ・感情の性質）から具体的な日本語フレーズを生成"""
     if len(sub_df) == 0:
         return f"{role_hint}の声"
 
@@ -267,10 +266,6 @@ def _try_gemini_axis_phrase(left_samples: list[str], right_samples: list[str]) -
 
 
 def describe_umap_axes(df: pd.DataFrame) -> tuple[str, str]:
-    """
-    UMAP 散布図の横軸・縦軸について、両端で同じ表現が被らない具体的な対比ラベルを生成する。
-    縦軸はグラフタイトルと被らないよう改行（<br>）を入れる。
-    """
     if len(df) < 4 or not {"umap_x", "umap_y", "text"}.issubset(df.columns):
         return (
             "横軸（左：演出や場面への感動の声 ⇔ 右：システムや仕様を議論する声）",
@@ -425,16 +420,21 @@ def recluster_with_constraints(
     return apply_keyword_island_labels(out)
 
 
-def select_top_comments_balanced(df: pd.DataFrame, top_n: int = 15) -> pd.DataFrame:
+def select_top_comments_balanced(
+    df: pd.DataFrame,
+    top_n: int = 15,
+    min_per_cluster: int = 1,
+) -> pd.DataFrame:
+    """上位エンゲージメントコメント抽出において、各クラスターから min_per_cluster 件以上を保証して返す"""
     if len(df) == 0:
         return df.copy()
     if "cluster" not in df.columns:
         return df.sort_values("like_count", ascending=False).head(top_n).copy()
 
     guaranteed_indices: list[Any] = []
-    for _, grp in df.groupby("cluster"):
-        top_idx = grp.sort_values("like_count", ascending=False).index[0]
-        guaranteed_indices.append(top_idx)
+    for cid in sort_cluster_ids_special_last(df["cluster"].unique().tolist()):
+        grp = df[df["cluster"] == cid].sort_values("like_count", ascending=False)
+        guaranteed_indices.extend(grp.head(max(1, int(min_per_cluster))).index.tolist())
 
     guaranteed_set = set(guaranteed_indices)
     remain_slots = max(0, int(top_n) - len(guaranteed_indices))
@@ -464,6 +464,7 @@ def parse_top_replies(raw_replies: Any, max_n: int = 3) -> list[dict[str, Any]]:
 
 
 def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
+    """文字数・感嘆符・タイムスタンプ・返信数・文脈極性に基づき投稿スタイルを客観分類（絵文字なし）"""
     out = df.copy()
     if len(out) == 0:
         out["posting_style"] = []
@@ -476,22 +477,22 @@ def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
         replies = int(row.get("reply_count", 0) or 0)
         polarity = str(row.get("polarity", "neutral"))
         has_timestamp = bool(re.search(r"\b\d{1,2}:\d{2}\b", text))
-        has_excitement = bool(re.search(r"[!！✨❤👏😭🔥ww草]+", text))
+        has_excitement = bool(re.search(r"[!！ww草]+", text))
 
         if has_timestamp:
-            styles.append("⏱️ タイムスタンプ共有型（見どころ案内）")
+            styles.append("タイムスタンプ共有型（見どころ案内）")
         elif replies >= 2 or "?" in text or "？" in text:
-            styles.append("💬 議論・質問型（会話・意見交換）")
+            styles.append("議論・質問型（会話・意見交換）")
         elif length >= 60:
-            styles.append("📝 長文考察・感想型（詳細な文脈記述）")
+            styles.append("長文考察・感想型（詳細な文脈記述）")
         elif polarity == "both":
-            styles.append("⚖️ 両面評価・葛藤型（ポジネガ混在）")
+            styles.append("両面評価・葛藤型（ポジネガ混在）")
         elif polarity == "negative":
-            styles.append("⚠️ 批判・改善要望型（ネガティブ文脈）")
+            styles.append("批判・改善要望型（ネガティブ文脈）")
         elif has_excitement or polarity == "positive":
-            styles.append("🔥 熱狂・共感リアクション型（短文称賛）")
+            styles.append("熱狂・共感リアクション型（短文称賛）")
         else:
-            styles.append("💬 一般短文・その他型")
+            styles.append("一般短文・その他型")
 
     out["posting_style"] = styles
     return out

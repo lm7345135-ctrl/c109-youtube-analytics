@@ -30,7 +30,7 @@ FALLBACK_BLIND_PAIRS = [
 ]
 
 REPORT_SECTION_OPTIONS = [
-    "コメントの島（全体サマリー・上位コメント）",
+    "クラスター全体サマリー・上位コメント",
     "クラスター別・投稿スタイル比較",
     "厳選代表コメント（PuLP / GA 最適解）",
     "A/B テスト統計評価",
@@ -38,12 +38,12 @@ REPORT_SECTION_OPTIONS = [
 
 
 def render_hover_tip(label: str, tip_text: str, target: Any = None) -> None:
-    """タブを開く前にマウスカーソルを重ねるだけで概要がポップアップする小型バッジ"""
+    """タブを開く前にマウスカーソルを重ねるだけで概要がポップアップする小型バッジ（絵文字なし）"""
     container = target if target is not None else st
     safe_lbl = html.escape(label)
     safe_tip = html.escape(tip_text)
     container.markdown(
-        f"<div class='c109-tip-row'><span class='c109-tip-badge'>ℹ️ {safe_lbl}<span class='c109-tip-pop'>{safe_tip}</span></span></div>",
+        f"<div class='c109-tip-row'><span class='c109-tip-badge'>[概要] {safe_lbl}<span class='c109-tip-pop'>{safe_tip}</span></span></div>",
         unsafe_allow_html=True,
     )
 
@@ -52,11 +52,16 @@ def build_dynamic_blind_pairs(df: pd.DataFrame) -> list[dict[str, str]]:
     if len(df) == 0 or "cluster" not in df.columns:
         return FALLBACK_BLIND_PAIRS
 
+    cids = sorted(int(c) for c in df["cluster"].unique() if int(c) != -1)
+    if -1 in set(df["cluster"].unique().tolist()):
+        cids.append(-1)
+
     pairs: list[dict[str, str]] = []
-    for cid, grp in df.groupby("cluster"):
+    for cid in cids:
+        grp = df[df["cluster"] == cid]
         if len(grp) == 0:
             continue
-        default_lbl = "その他（類似度閾値未満）" if int(cid) == -1 else f"クラスター{int(cid) + 1}"
+        default_lbl = "特殊クラスター（類似度閾値未満）" if cid == -1 else f"クラスター{cid + 1}"
         label = str(grp["cluster_label"].iloc[0]) if "cluster_label" in grp.columns else default_lbl
         top = grp.sort_values("like_count", ascending=False).head(2)
         t1 = str(top.iloc[0]["text"]).replace("\n", " ")[:48]
@@ -66,7 +71,7 @@ def build_dynamic_blind_pairs(df: pd.DataFrame) -> list[dict[str, str]]:
         neg_pct = float((grp["polarity"] == "negative").mean() * 100) if "polarity" in grp.columns else 5.0
 
         qlora_summary = (
-            f"「{label}」（全{len(grp)}件）では、特に『{t1}』（👍{lk1}）に代表される固有表現への熱量が高く、"
+            f"「{label}」（全{len(grp)}件）では、特に『{t1}』（いいね{lk1}）に代表される固有表現への熱量が高く、"
             f"好意反応 {pos_pct:.0f}%・批判反応 {neg_pct:.0f}% の分布となっています（根拠: [{id1}]）。"
         )
         gemini_summary = (
@@ -206,7 +211,7 @@ def generate_markdown_report(
         )
         for _, row in top_comments.iterrows():
             label = row.get("cluster_label", f"クラスター{int(row.get('cluster', 0)) + 1}")
-            lines.append(f"- [{label}] (👍 {int(row['like_count'])}) {row['text']}")
+            lines.append(f"- [{label}] (いいね {int(row['like_count'])}) {row['text']}")
         lines.append("")
 
     if REPORT_SECTION_OPTIONS[1] in sections and "cluster_label" in df.columns and len(df) > 0:
@@ -216,13 +221,13 @@ def generate_markdown_report(
             n_cnt = int((grp["polarity"] == "negative").sum()) if "polarity" in grp.columns else 0
             b_cnt = int((grp["polarity"] == "both").sum()) if "polarity" in grp.columns else 0
             avg_l = float(grp["text"].astype(str).str.len().mean())
-            lines.append(f"- **{label}** ({len(grp)}件): 平均{avg_l:.0f}文字 / 👍ポジ {p_cnt} / ⚠️ネガ {n_cnt} / ⚖️混在 {b_cnt}")
+            lines.append(f"- **{label}** ({len(grp)}件): 平均{avg_l:.0f}文字 / ポジ {p_cnt} / ネガ {n_cnt} / 混在 {b_cnt}")
         lines.append("")
 
     if REPORT_SECTION_OPTIONS[2] in sections and selected_portfolio is not None and len(selected_portfolio) > 0:
         lines.append("## 3. 企画用・厳選代表コメント（PuLP / GA 最適解）")
         for _, row in selected_portfolio.iterrows():
-            lines.append(f"- [{row.get('cluster_label', '')}] (👍 {int(row.get('like_count', 0))}) {row.get('text', '')}")
+            lines.append(f"- [{row.get('cluster_label', '')}] (いいね {int(row.get('like_count', 0))}) {row.get('text', '')}")
         lines.append("")
 
     if REPORT_SECTION_OPTIONS[3] in sections:
@@ -231,7 +236,6 @@ def generate_markdown_report(
                 "## 4. A/B テスト ＆ 継続的学習（CT）評価",
                 f"- QLoRA 採用回数: **{ab_stats['qlora_wins']} 回**",
                 f"- Gemini 採用回数: **{ab_stats['gemini_wins']} 回**",
-                f"- 判定: **{ab_stats['verdict_ja']}**",
                 f"- 運用おすすめアクション: {ab_stats['action_guide']}",
                 f"- カイ二乗適合度 p 値: **{ab_stats['chi2_p_value']}** / 厳密二項 p 値: **{ab_stats['binom_p_value']}**",
                 f"- ベイズリード率 P(Gemini > QLoRA): **{ab_stats['prob_gemini_better']}%**",
@@ -245,13 +249,14 @@ def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
     fig, axes = plt.subplots(1, 2, figsize=(12, 5), dpi=300)
 
     ax0 = axes[0]
-    clusters = sorted(df["cluster"].unique()) if len(df) else []
+    raw_clusters = sorted(int(c) for c in df["cluster"].unique()) if len(df) else []
+    clusters = [c for c in raw_clusters if c != -1] + ([ -1 ] if -1 in raw_clusters else [])
     palette = ["#E63946", "#1D4ED8", "#16A34A", "#F97316", "#9333EA", "#06B6D4", "#EC4899", "#84CC16"]
     for idx, cid in enumerate(clusters):
         sub = df[df["cluster"] == cid]
         sizes = np.clip(sub["like_count"].to_numpy(dtype=float) * 0.4 + 25.0, 25.0, 260.0)
-        color = "#B0B7C3" if int(cid) == -1 else palette[idx % len(palette)]
-        lbl = f"Other (n={len(sub)})" if int(cid) == -1 else f"Cluster {int(cid) + 1} (n={len(sub)})"
+        color = "#B0B7C3" if cid == -1 else palette[idx % len(palette)]
+        lbl = f"Special Cluster (n={len(sub)})" if cid == -1 else f"Cluster {cid + 1} (n={len(sub)})"
         ax0.scatter(
             sub["umap_x"], sub["umap_y"], s=sizes, alpha=0.82, color=color,
             label=lbl, edgecolors="white", linewidths=0.5,
@@ -309,14 +314,13 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
         c.drawString(42, y, text)
         y -= step
 
-    draw_line("C109 YouTube / X Analytics & MLOps Studio レポート", size=15, step=22)
+    draw_line("C109 YouTube / X Analytics レポート", size=15, step=22)
     draw_line(f"出力日時: {now}", size=9, step=20)
     draw_line("1. エグゼクティブ・サマリー", size=12, step=18)
     draw_line(f"・対象コメント総数: {len(df):,} 件 / 抽出クラスター数: {df['cluster'].nunique() if len(df) else 0}")
     draw_line(f"・ポジのみ: {pos_rate:.1f}% / ネガのみ: {neg_rate:.1f}% / 両方(混在): {both_rate:.1f}%", step=22)
     draw_line("2. A/B テスト ＆ 統計検定結果", size=12, step=18)
     draw_line(f"・採用回数: QLoRA {ab_stats['qlora_wins']} 回 / Gemini {ab_stats['gemini_wins']} 回")
-    draw_line(f"・判定: {ab_stats['verdict_ja']}")
     draw_line(f"・カイ二乗 p 値: {ab_stats['chi2_p_value']} / 厳密二項 p 値: {ab_stats['binom_p_value']}", step=22)
     draw_line("3. 上位エンゲージメントコメント（Top 5）", size=12, step=18)
     for idx, (_, row) in enumerate(df.sort_values("like_count", ascending=False).head(5).iterrows(), start=1):
@@ -330,7 +334,7 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
 
 def answer_guide_bot(query: str) -> str:
     q = query.lower()
-    if "島" in q or "umap" in q or "クラスター" in q or "散布図" in q or "軸" in q:
+    if "クラスター" in q or "umap" in q or "散布図" in q or "軸" in q:
         return "メイン画面では『話題の近さマップ』と『反応マップ』を切替できます。上位コメント表の行をクリックすると返信上位3件とクラスター内容のAI要約全文が表示されます。"
     if "pulp" in q or "遺伝" in q or "最適" in q or "代表" in q or "記憶" in q or "推薦" in q:
         return "パネル2で代表コメントの選出条件（PuLP/GA）とコメント推薦機能の学習をまとめて調整できます。好みを記憶すると次回以降もデフォルト適用されます。"
@@ -351,21 +355,21 @@ def _set_main_panel_ab() -> None:
     st.session_state["active_main_panel"] = "ab"
 
 
-@st.dialog("📋 分析結果の出力プレビュー", width="large")
+@st.dialog("分析結果の出力プレビュー", width="large")
 def _open_export_preview_dialog(report_md: str, png_bytes: bytes | None, df: pd.DataFrame, stats: dict[str, Any]) -> None:
-    pt1, pt2, pt3 = st.tabs(["📄 Markdown プレビュー", "🖼️ 300DPI PNG 画像プレビュー", "📕 PDF 収録構成"])
+    pt1, pt2, pt3 = st.tabs(["Markdown プレビュー", "300DPI PNG 画像プレビュー", "PDF 収録構成"])
     with pt1:
         st.markdown(report_md)
     with pt2:
         if png_bytes:
             st.image(png_bytes, caption="出力される高解像度 PNG（300 DPI）", width="stretch")
         else:
-            st.info("まだ PNG が生成されていません。サイドバーの「🔄 PDF / PNG を生成」ボタンを押してから再度プレビューを開くと確認できます。")
+            st.info("まだ PNG が生成されていません。サイドバーの「現在の分析結果で PDF / PNG を生成」ボタンを押してから再度プレビューを開くと確認できます。")
     with pt3:
         st.markdown(
             f"**PDF に出力される内容サマリー**\n"
             f"- 対象コメント総数: `{len(df):,} 件` / クラスター数: `{df['cluster'].nunique() if len(df) else 0}`\n"
-            f"- A/B テスト結果: `QLoRA {stats['qlora_wins']}回` vs `Gemini {stats['gemini_wins']}回`（判定: `{stats['verdict_ja']}`）\n"
+            f"- A/B テスト結果: `QLoRA {stats['qlora_wins']}回` vs `Gemini {stats['gemini_wins']}回`\n"
             f"- 上位エンゲージメントコメント Top 5（日本語フォント対応 A4 レポート）"
         )
 
@@ -375,14 +379,14 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
     stats = compute_ab_statistics(st.session_state["ab_logs"])
 
     st.sidebar.divider()
-    st.sidebar.markdown("**③ 出力・ヘルプ**")
+    st.sidebar.markdown("**3. 出力・ヘルプ**")
     render_hover_tip(
-        "出力・保存の概要（ホバー）",
+        "出力・保存",
         "現在の分析結果を Markdown・日本語PDF・300DPI高画質PNG として保存でき、保存前にプレビュー確認も可能です。",
         target=st.sidebar,
     )
     with st.sidebar.expander(
-        "📥 分析結果の出力・保存 (MD / PDF / PNG)",
+        "分析結果の出力・保存 (MD / PDF / PNG)",
         expanded=(st.session_state.get("active_sidebar_panel") == "export"),
     ):
         selected_sections = st.multiselect(
@@ -399,7 +403,7 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
         )
 
         if st.button(
-            "👁️ 出力内容をプレビュー確認",
+            "出力内容をプレビュー確認",
             key="btn_preview_exports",
             width="stretch",
             on_click=_set_sidebar_panel,
@@ -409,7 +413,7 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
             _open_export_preview_dialog(report_md, st.session_state.get("cached_png_bytes"), df, stats)
 
         st.download_button(
-            label="📄 Markdown をすぐ保存",
+            label="Markdown をすぐ保存",
             data=report_md.encode("utf-8"),
             file_name="c109_analytics_report.md",
             mime="text/markdown",
@@ -418,7 +422,7 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
         )
 
         if st.button(
-            "🔄 現在の分析結果で PDF / PNG を生成",
+            "現在の分析結果で PDF / PNG を生成",
             key="btn_generate_exports",
             type="primary",
             width="stretch",
@@ -431,9 +435,9 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
                 st.session_state["cached_export_time"] = datetime.datetime.now().strftime("%H:%M:%S")
 
         if "cached_pdf_bytes" in st.session_state and "cached_png_bytes" in st.session_state:
-            st.caption(f"✅ 生成済み（{st.session_state.get('cached_export_time', '')} 時点）")
+            st.caption(f"生成済み（{st.session_state.get('cached_export_time', '')} 時点）")
             st.download_button(
-                label="📕 日本語 PDF を保存",
+                label="日本語 PDF を保存",
                 data=st.session_state["cached_pdf_bytes"],
                 file_name="c109_analytics_report.pdf",
                 mime="application/pdf",
@@ -441,7 +445,7 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
                 key="sb_dl_pdf",
             )
             st.download_button(
-                label="🖼️ 高解像度 PNG を保存 (300DPI)",
+                label="高解像度 PNG を保存 (300DPI)",
                 data=st.session_state["cached_png_bytes"],
                 file_name="c109_analytics_300dpi.png",
                 mime="image/png",
@@ -453,12 +457,12 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
         st.session_state["sb_guide_input"] = ""
 
     render_hover_tip(
-        "操作ガイドの概要（ホバー）",
+        "操作ガイド",
         "画面の用語や使い方が分からないとき、日本語で質問すると完全無料で即座に解説を返します。",
         target=st.sidebar,
     )
     with st.sidebar.expander(
-        "❓ 操作ガイド Q&A ボット (無料)",
+        "操作ガイド Q&A ボット (無料)",
         expanded=(st.session_state.get("active_sidebar_panel") == "qa"),
     ):
         guide_q = st.text_input(
@@ -473,17 +477,17 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
 
 
 def render_ab_inline_section(df: pd.DataFrame) -> None:
-    """パネル①：AI要約モデルの選考"""
+    """パネル1：AI要約モデルの選考"""
     _init_ab_state()
     service_url = st.session_state.get("cloud_run_url", "")
     id_token = st.session_state.get("cloud_run_token", "")
 
     _, active_name, _ = get_active_summary_model_and_map(df)
-    st.info(f"✨ **下記で採用回数が多い方が自動でメイン表の『クラスター内容のAI要約モデル』列へ切り替わります**（現在適用中: `{active_name}`）")
-    st.caption("💰 **料金について：** QLoRA（独自軽量AI）は無料・ローカル処理、Gemini も無料枠／ローカル代替で動作するため、この画面を使っても**利用者に課金は一切発生しません**。")
+    st.info(f"下記で採用回数が多い方が自動でメイン表の『クラスター内容のAI要約モデル』列へ切り替わります（現在適用中: `{active_name}`）")
+    st.caption("料金について：QLoRA（独自軽量AI）は無料・ローカル処理、Gemini も無料枠／ローカル代替で動作するため、この画面を使っても利用者に課金は一切発生しません。")
 
     blind_mode = st.toggle(
-        "🕶️ ブラインドモード（モデル名を隠してモデル X / Y として公平比較する）",
+        "ブラインドモード（モデル名を隠してモデル X / Y として公平比較する）",
         value=False,
         key="ab_blind_mode",
         on_change=_set_main_panel_ab,
@@ -508,7 +512,7 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
         )
     with rst_col:
         st.write("")
-        if st.button("🔄 採用履歴リセット", key="btn_reset_ab", width="stretch", on_click=_set_main_panel_ab):
+        if st.button("採用履歴リセット", key="btn_reset_ab", width="stretch", on_click=_set_main_panel_ab):
             st.session_state["ab_logs"] = []
             st.rerun()
 
@@ -536,7 +540,7 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
             winner=winner, loser=loser, topic=pair["topic"],
             chosen_text=pair[winner], rejected_text=pair[loser],
         )
-        st.session_state["ab_last_msg"] = f"採用を記録しました！ 勝者: `{winner}`（対抗: `{loser}`）｜{sync_msg}｜CT保存: `{ct_res['bigquery']['status']}`"
+        st.session_state["ab_last_msg"] = f"採用を記録しました。勝者: `{winner}`（対抗: `{loser}`）｜{sync_msg}｜CT保存: `{ct_res['bigquery']['status']}`"
         st.session_state["ab_pair_idx"] += 1
         st.session_state["ab_order_swapped"] = random.choice([True, False])
 
@@ -544,13 +548,12 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
         st.success(st.session_state["ab_last_msg"])
 
     stats = compute_ab_statistics(st.session_state["ab_logs"])
-    m1, m2, m3 = st.columns([1, 1, 2])
+    m1, m2 = st.columns(2)
     m1.metric("QLoRA採用回数", f"{stats['qlora_wins']} 回")
     m2.metric("Gemini採用回数", f"{stats['gemini_wins']} 回")
-    m3.metric("実力差の判定", stats["verdict_ja"])
 
     with st.container(border=True):
-        st.markdown("**🚦 モデル切替サイン（リード率 ＆ 統計的確証度）**")
+        st.markdown("**モデル切替サイン（リード率 ＆ 統計的確証度）**")
         st.info(f"**運用おすすめアクション:** {stats['action_guide']}")
 
         s1, s2 = st.columns(2)
@@ -561,7 +564,7 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
                 help="今の採用結果だけを見たときに『どちらのAIの方が優秀そうか』をパーセントで示した勢いメーターです。",
             )
             st.caption(
-                "💬 **例えるなら：** 「今のところ 7 対 3 で A 案の方が人気だね！」という**現時点の勝ち負けの勢い**です。"
+                "例えるなら：「今のところ 7 対 3 で A 案の方が人気だね！」という現時点の勝ち負けの勢いです。"
             )
         with s2:
             if stats["small_sample_warning"]:
@@ -579,8 +582,8 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
                 )
                 st.caption(f"（参考：厳密二項検定 p値 = {stats['binom_p_value']}）")
             st.caption(
-                "💬 **例えるなら：** 「3回じゃんけんして2回勝っただけなら偶然かも？ でも10回やって8回勝ったら実力だね！」を見極める誤判定ブレーキです。"
-                "**0.05 未満**になったら『もうまぐれじゃないから現時点のリード率を信用して良い』サインになります。"
+                "例えるなら：「3回じゃんけんして2回勝っただけなら偶然かも？ でも10回やって8回勝ったら実力だね！」を見極める誤判定ブレーキです。"
+                "0.05 未満になったら『もうまぐれの分析結果じゃないから現時点のリード率を信用して良い』サインになります。"
             )
 
         top_label = df["cluster_label"].mode().iloc[0] if "cluster_label" in df.columns and len(df) else "ライブ演出"
@@ -590,12 +593,12 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
             "high detail, vibrant crowd energy, masterpiece, 8k"
         )
         st.text_area(
-            "🎨 Colab SDXL コンセプトビジュアル用プロンプト（Phase 5 将来拡張）",
+            "Colab SDXL コンセプトビジュアル用プロンプト（Phase 5 将来拡張）",
             value=sdxl_prompt,
             height=70,
         )
         st.caption(
-            "※ **これは何？** 一番盛り上がっている話題をもとに、画像生成AI（Google Colab の Stable Diffusion XL）で企画書の表紙やイメージ画を作りたいときにコピペして使える英語の指示文です。使わなくても通常の分析には影響しません。"
+            "補足：一番盛り上がっている話題をもとに、画像生成AI（Google Colab の Stable Diffusion XL）で企画書の表紙やイメージ画を作りたいときにコピペして使える英語の指示文です。使わなくても通常の分析には影響しません。"
         )
 
 
