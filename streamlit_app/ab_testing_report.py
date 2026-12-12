@@ -483,7 +483,7 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
 
     _, active_name, _ = get_active_summary_model_and_map(df)
     st.info(f"下記で採用回数が多い方が自動でメイン表の『クラスター内容のAI要約モデル』列へ切り替わります（現在適用中: `{active_name}`）")
-    st.caption("料金について：QLoRAは無料・ローカル処理、Gemini も無料枠／ローカル代替で動作するため、課金は一切発生しません。")
+    st.caption("QLoRAは無料・ローカル処理、Gemini も無料枠／ローカル代替で動作するため、課金は一切発生しません。")
 
     blind_mode = st.toggle(
         "ブラインドモード（モデル名を隠してモデル X / Y として公平比較する）",

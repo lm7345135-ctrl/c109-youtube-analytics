@@ -78,13 +78,37 @@ def _strip_parens(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def _format_persona_model_choice(choice: str) -> str:
-    s = str(choice)
-    if "自動" in s or "フォールバック" in s:
-        return "自動フォールバック(参考)"
-    if "ローカル" in s or "決定論" in s or "RAG" in s:
-        return "実コメント準拠のルールベース回答"
-    return _strip_parens(s)
+def _get_ai_only_model_choices() -> list[str]:
+    """MODEL_CHOICES から自動フォールバック・ローカルルールベースを除いた純粋なAIモデル候補を返す"""
+    ai_only = [
+        c for c in MODEL_CHOICES
+        if not any(kw in str(c) for kw in ("自動", "フォールバック", "ローカル", "決定論", "RAG"))
+    ]
+    return ai_only if ai_only else list(MODEL_CHOICES)
+
+
+def _get_rule_based_model_key() -> str:
+    for c in MODEL_CHOICES:
+        if any(kw in str(c) for kw in ("ローカル", "決定論", "RAG")):
+            return str(c)
+    return MODEL_CHOICES[-1] if MODEL_CHOICES else "local_rag"
+
+
+def _did_model_match_strict(requested_choice: str, actual_mode: str) -> bool:
+    """自動フォールバックOFF時に、指定したAIモデルが実際に実行されたか検証する"""
+    req = str(requested_choice).lower()
+    act = str(actual_mode).lower()
+    if any(k in act for k in ("local", "deterministic", "rule", "fallback")):
+        return False
+    if "gemini" in req:
+        return "gemini" in act
+    if "groq" in req:
+        return "groq" in act
+    if "hf" in req or "hugging" in req:
+        return ("hf" in act) or ("hugging" in act)
+    if "qlora" in req or "lora" in req:
+        return ("qlora" in act) or ("lora" in act)
+    return True
 
 
 def _format_lang_preset_choice(choice: str) -> str:
@@ -624,7 +648,7 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
         "ファンペルソナ AI (仮想インタビュー)",
         expanded=(st.session_state.get("active_sidebar_panel") == "persona"),
     ):
-        st.caption("料金について：無料枠・ローカル処理で動くため課金は一切発生しません。")
+        st.caption("無料枠・ローカル処理で動くため課金は一切発生しません。")
         if len(df) == 0:
             st.caption("対象データがありません。")
         else:
@@ -637,15 +661,37 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
                 "対象クラスター", list(cluster_opts.keys()), key="persona_island_select",
                 on_change=_set_sidebar_panel, args=("persona",),
             )
-            model_choice = st.selectbox(
-                "使用AIモデル",
-                MODEL_CHOICES,
-                format_func=_format_persona_model_choice,
-                key="persona_model_select",
+
+            use_rule_based = st.checkbox(
+                "実コメント準拠のルールベース回答",
+                value=False,
+                key="persona_use_rule_based",
                 on_change=_set_sidebar_panel,
                 args=("persona",),
             )
-            st.caption("参考：\n上限到達時はGemini➡Groq➡HF➡ローカルRAGの順番にモデル適用されます")
+            st.caption("参考：対象クラスター内の実コメントから質問文のキーワードに近いコメントといいね数上位のコメントをAIなしで自動抽出します")
+
+            ai_choices = _get_ai_only_model_choices()
+            selected_ai_model = st.selectbox(
+                "使用AIモデル",
+                ai_choices,
+                format_func=_strip_parens,
+                key="persona_model_select",
+                disabled=use_rule_based,
+                on_change=_set_sidebar_panel,
+                args=("persona",),
+            )
+
+            enable_fallback = st.checkbox(
+                "自動フォールバックを有効にする",
+                value=True,
+                key="persona_enable_fallback",
+                disabled=use_rule_based,
+                on_change=_set_sidebar_panel,
+                args=("persona",),
+            )
+            st.caption("参考：\n上限到達時はGemini➡Groq➡HF➡実コメント準拠のルールベース回答の順番に適用されます")
+
             chosen_cid = cluster_opts[chosen_label]
 
             with st.form("persona_chat_form", clear_on_submit=False):
@@ -655,13 +701,27 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
                     on_click=_set_sidebar_panel, args=("persona",),
                 )
             if submitted and q.strip():
-                with st.spinner("ペルソナAIが根拠コメントを参照中..."):
-                    res = answer_as_persona(df, chosen_cid, q, model_choice=model_choice)
-                st.session_state["persona_chat"].append({"role": "user", "content": f"【{chosen_label}】{q}"})
-                st.session_state["persona_chat"].append(
-                    {"role": "assistant", "content": f"{res['answer']}\n\n*model: `{res['mode']}` / 根拠: {', '.join(res['citations'])}*"}
-                )
-                st.rerun()
+                with st.spinner("回答を作成中..."):
+                    if use_rule_based:
+                        res = answer_as_persona(df, chosen_cid, q, model_choice=_get_rule_based_model_key())
+                        st.session_state["persona_chat"].append({"role": "user", "content": f"【{chosen_label}】{q}"})
+                        st.session_state["persona_chat"].append(
+                            {"role": "assistant", "content": f"{res['answer']}\n\n*方式: `実コメント準拠のルールベース回答` / 根拠: {', '.join(res['citations'])}*"}
+                        )
+                        st.rerun()
+                    else:
+                        res = answer_as_persona(df, chosen_cid, q, model_choice=selected_ai_model)
+                        if (not enable_fallback) and (not _did_model_match_strict(selected_ai_model, res.get("mode", ""))):
+                            st.error(
+                                f"解析エラー：選択したモデル（{_strip_parens(selected_ai_model)}）に接続できませんでした（APIキー未設定または上限到達）。"
+                                "上の「自動フォールバックを有効にする」または「実コメント準拠のルールベース回答」をオンにして再実行してください。"
+                            )
+                        else:
+                            st.session_state["persona_chat"].append({"role": "user", "content": f"【{chosen_label}】{q}"})
+                            st.session_state["persona_chat"].append(
+                                {"role": "assistant", "content": f"{res['answer']}\n\n*model: `{res['mode']}` / 根拠: {', '.join(res['citations'])}*"}
+                            )
+                            st.rerun()
 
             if st.session_state["persona_chat"]:
                 st.button("会話履歴をクリア", key="btn_clear_persona", width="stretch", on_click=_clear_persona_chat)
@@ -1039,7 +1099,6 @@ def render_style_and_flow_section(df: pd.DataFrame) -> None:
         sub_df = styled_df[styled_df["cluster_label"] == focus_island].copy()
         total_n = max(1, len(sub_df))
 
-        # 重複・漏れゼロの排他的な 3 区分（3区分の分子合計 == クラスター全コメント数）
         is_deep = (sub_df["text"].astype(str).str.len() >= 40) | (sub_df["reply_count"] >= 1)
         is_emotion = (~is_deep) & (sub_df["polarity"] != "neutral")
         is_light = (~is_deep) & (~is_emotion)
@@ -1233,69 +1292,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     comment_boost = compute_learning_comment_boost(working_df, island_feedback=fb, apply_learning=apply_learning, active_feedback_clusters=active_cids)
     has_active_boost = bool(apply_learning and len(active_cids) > 0 and float(comment_boost.max() if len(comment_boost) else 0.0) > 0.0)
 
-    # クラスター別サマリー表
-    st.markdown("**クラスター別 コメント数・感情構成サマリー**")
-    summary_tbl = _build_cluster_summary_table(working_df)
-    st.dataframe(
-        summary_tbl, width="stretch", hide_index=True,
-        column_config={
-            "クラスターラベル": st.column_config.TextColumn(width="medium", help="話題ごとのグループ名です。末尾に特殊クラスターと全体合計を配置しています。"),
-            "表示コメント数": st.column_config.TextColumn(width="small", help="そのクラスターに属しているコメントの件数です（例：『42 件』）。"),
-            "ポジティブコメントのみ": st.column_config.TextColumn(width="small", help="批判を含まず好意・称賛のみを示すコメントの割合と件数です（例：『45.0% (18件)』）。"),
-            "ネガティブコメントのみ": st.column_config.TextColumn(width="small", help="不満・改善要望が中心のコメントの割合と件数です（例：『10.0% (4件)』）。"),
-            "両方（混在）": st.column_config.TextColumn(width="small", help="良い点と悪い点の両方に触れているコメントの割合と件数です（例：『15.0% (6件)』）。"),
-            "いずれでもない": st.column_config.TextColumn(width="small", help="事実報告や短文ツッコミなど中立的なコメントの割合と件数です（例：『30.0% (12件)』）。"),
-        },
-    )
-
-    map_mode = st.radio(
-        "メイングラフの表示切替",
-        [
-            "話題の近さマップ (文意が近いほど近くに点同士が配置)",
-            "反応マップ (縦軸：いいね数 × 横軸：返信数)",
-        ],
-        horizontal=True,
-        key="scatter_axis_mode",
-    )
-
-    plot_df, color_map, legend_order = _build_island_color_map_with_counts(working_df)
-    plot_df["いいね数"] = plot_df["like_count"]
-    plot_df["返信数"] = plot_df["reply_count"]
-    plot_df["文脈分類"] = plot_df["polarity_ja"]
-    plot_df["ポジネガ比率"] = plot_df["pos_neg_ratio"]
-    plot_df["本文"] = plot_df["text"].apply(_wrap_hover_text)
-
-    if map_mode.startswith("話題"):
-        x_label, y_label = describe_umap_axes(plot_df)
-        fig = px.scatter(
-            plot_df, x="umap_x", y="umap_y", color="island_legend", color_discrete_map=color_map,
-            category_orders={"island_legend": legend_order},
-            size=np.clip(plot_df["like_count"] + 5, 5, 250),
-            hover_data={"umap_x": False, "umap_y": False, "island_legend": True, "いいね数": True, "返信数": True, "文脈分類": True, "ポジネガ比率": True, "本文": True},
-            title="コメントのクラスター分布（話題の近さマップ × いいね数バブル）", height=500,
-        )
-        fig.update_layout(
-            xaxis_title=x_label,
-            yaxis_title=y_label,
-            legend_title_text="クラスター（件数）",
-            margin=dict(l=95, r=20, t=55, b=65),
-        )
-    else:
-        fig = px.scatter(
-            plot_df, x="reply_count", y="like_count", color="island_legend", color_discrete_map=color_map,
-            category_orders={"island_legend": legend_order},
-            size=np.clip(plot_df["like_count"] + 5, 5, 250),
-            hover_data={"reply_count": False, "like_count": False, "island_legend": True, "いいね数": True, "返信数": True, "文脈分類": True, "ポジネガ比率": True, "本文": True},
-            title="反応マップ（縦軸：いいね数 × 横軸：返信数）", height=480,
-        )
-        fig.update_layout(xaxis_title="返信数", yaxis_title="いいね数", legend_title_text="クラスター（件数）")
-    fig.update_traces(marker=dict(line=dict(width=1, color="white"), opacity=0.88))
-    st.plotly_chart(fig, width="stretch")
-
-    if not map_mode.startswith("話題") and int(working_df["reply_count"].max()) == 0:
-        st.caption("補足：現在の蓄積データは返信数がすべて 0 件のため、横軸 0 の位置に縦並びで表示されています（API直接取得やサンプルで横方向にも広がります）。")
-
-    # 上位エンゲージメントコメント（クラスター1,2,3,4...順・特殊クラスター最下部・文脈分類列削除）
+    # 1. 上位エンゲージメントコメント (行クリックで返信上位3件)
     _, _, summary_map = get_active_summary_model_and_map(working_df)
     st.subheader("上位エンゲージメントコメント (行クリックで返信上位3件)")
 
@@ -1327,7 +1324,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     }
     table_event = st.dataframe(
         ranked_view[display_cols].rename(columns=rename_map),
-        width="stretch", height=420, hide_index=True, on_select="rerun", selection_mode="single-row", key="top_comments_table",
+        width="stretch", height=320, hide_index=True, on_select="rerun", selection_mode="single-row", key="top_comments_table",
         column_config={
             "クラスターラベル": st.column_config.TextColumn(
                 width="small",
@@ -1375,6 +1372,69 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                         st.markdown(f"- **{idx_r}位** (いいね{int(rep.get('like_count', 0))}) {rep.get('text', '')}")
                 else:
                     st.caption("このコメントには返信データがありません。")
+
+    # 2. コメントのクラスター分布（図）
+    map_mode = st.radio(
+        "メイングラフの表示切替",
+        [
+            "話題の近さマップ (文意が近いほど近くに点同士が配置)",
+            "反応マップ (縦軸：いいね数 × 横軸：返信数)",
+        ],
+        horizontal=True,
+        key="scatter_axis_mode",
+    )
+
+    plot_df, color_map, legend_order = _build_island_color_map_with_counts(working_df)
+    plot_df["いいね数"] = plot_df["like_count"]
+    plot_df["返信数"] = plot_df["reply_count"]
+    plot_df["文脈分類"] = plot_df["polarity_ja"]
+    plot_df["ポジネガ比率"] = plot_df["pos_neg_ratio"]
+    plot_df["本文"] = plot_df["text"].apply(_wrap_hover_text)
+
+    if map_mode.startswith("話題"):
+        x_label, y_label = describe_umap_axes(plot_df)
+        fig = px.scatter(
+            plot_df, x="umap_x", y="umap_y", color="island_legend", color_discrete_map=color_map,
+            category_orders={"island_legend": legend_order},
+            size=np.clip(plot_df["like_count"] + 5, 5, 250),
+            hover_data={"umap_x": False, "umap_y": False, "island_legend": True, "いいね数": True, "返信数": True, "文脈分類": True, "ポジネガ比率": True, "本文": True},
+            title="コメントのクラスター分布（話題の近さマップ × いいね数バブル）", height=500,
+        )
+        fig.update_layout(
+            xaxis_title=x_label,
+            yaxis_title=y_label,
+            legend_title_text="クラスター（件数）",
+            margin=dict(l=95, r=20, t=55, b=65),
+        )
+    else:
+        fig = px.scatter(
+            plot_df, x="reply_count", y="like_count", color="island_legend", color_discrete_map=color_map,
+            category_orders={"island_legend": legend_order},
+            size=np.clip(plot_df["like_count"] + 5, 5, 250),
+            hover_data={"reply_count": False, "like_count": False, "island_legend": True, "いいね数": True, "返信数": True, "文脈分類": True, "ポジネガ比率": True, "本文": True},
+            title="反応マップ（縦軸：いいね数 × 横軸：返信数）", height=480,
+        )
+        fig.update_layout(xaxis_title="返信数", yaxis_title="いいね数", legend_title_text="クラスター（件数）")
+    fig.update_traces(marker=dict(line=dict(width=1, color="white"), opacity=0.88))
+    st.plotly_chart(fig, width="stretch")
+
+    if not map_mode.startswith("話題") and int(working_df["reply_count"].max()) == 0:
+        st.caption("補足：現在の蓄積データは返信数がすべて 0 件のため、横軸 0 の位置に縦並びで表示されています（API直接取得やサンプルで横方向にも広がります）。")
+
+    # 3. クラスター別 コメント数・感情構成サマリー
+    st.markdown("**クラスター別 コメント数・感情構成サマリー**")
+    summary_tbl = _build_cluster_summary_table(working_df)
+    st.dataframe(
+        summary_tbl, width="stretch", hide_index=True,
+        column_config={
+            "クラスターラベル": st.column_config.TextColumn(width="medium", help="話題ごとのグループ名です。末尾に特殊クラスターと全体合計を配置しています。"),
+            "表示コメント数": st.column_config.TextColumn(width="small", help="そのクラスターに属しているコメントの件数です（例：『42 件』）。"),
+            "ポジティブコメントのみ": st.column_config.TextColumn(width="small", help="批判を含まず好意・称賛のみを示すコメントの割合と件数です（例：『45.0% (18件)』）。"),
+            "ネガティブコメントのみ": st.column_config.TextColumn(width="small", help="不満・改善要望が中心のコメントの割合と件数です（例：『10.0% (4件)』）。"),
+            "両方（混在）": st.column_config.TextColumn(width="small", help="良い点と悪い点の両方に触れているコメントの割合と件数です（例：『15.0% (6件)』）。"),
+            "いずれでもない": st.column_config.TextColumn(width="small", help="事実報告や短文ツッコミなど中立的なコメントの割合と件数です（例：『30.0% (12件)』）。"),
+        },
+    )
 
     # サブ機能セクション見出し ＋ ホバー概要付き 3 統合パネル
     st.divider()
