@@ -24,8 +24,8 @@ import matplotlib.pyplot as plt
 FALLBACK_BLIND_PAIRS = [
     {
         "topic": "クラスター1: ライブ・演出共感",
-        "qlora_local": "終盤の演出とBGMの切り替わりに対し、ファンからの強い共感が集中しています（根拠: [SAMPLE_01]）。",
-        "gemini_api": "演出と音楽のシンクロが高く評価されており、特にクライマックスが感情のピークを形成しています（根拠: [SAMPLE_01]）。",
+        "qlora_local": "終盤の演出とBGMの切り替わりに対し、ファンからの強い共感が集中しています。",
+        "gemini_api": "演出と音楽のシンクロが高く評価されており、特にクライマックスが感情のピークを形成しています。",
     }
 ]
 
@@ -38,7 +38,7 @@ REPORT_SECTION_OPTIONS = [
 
 
 def render_hover_tip(label: str, tip_text: str, target: Any = None) -> None:
-    """タブを開く前にマウスカーソルを重ねるだけで概要がポップアップする小型バッジ（絵文字なし）"""
+    """タブを開く前にマウスカーソルを重ねるだけで概要がポップアップする小型バッジ"""
     container = target if target is not None else st
     safe_lbl = html.escape(label)
     safe_tip = html.escape(tip_text)
@@ -65,18 +65,17 @@ def build_dynamic_blind_pairs(df: pd.DataFrame) -> list[dict[str, str]]:
         label = str(grp["cluster_label"].iloc[0]) if "cluster_label" in grp.columns else default_lbl
         top = grp.sort_values("like_count", ascending=False).head(2)
         t1 = str(top.iloc[0]["text"]).replace("\n", " ")[:48]
-        id1 = str(top.iloc[0].get("comment_id", f"C{cid}_0"))
         lk1 = int(top.iloc[0]["like_count"])
         pos_pct = float((grp["polarity"] == "positive").mean() * 100) if "polarity" in grp.columns else 75.0
         neg_pct = float((grp["polarity"] == "negative").mean() * 100) if "polarity" in grp.columns else 5.0
 
         qlora_summary = (
             f"「{label}」（全{len(grp)}件）では、特に『{t1}』（いいね{lk1}）に代表される固有表現への熱量が高く、"
-            f"好意反応 {pos_pct:.0f}%・批判反応 {neg_pct:.0f}% の分布となっています（根拠: [{id1}]）。"
+            f"好意反応 {pos_pct:.0f}%・批判反応 {neg_pct:.0f}% の分布となっています。"
         )
         gemini_summary = (
             f"対象「{label}」のコメント群（{len(grp)}件）を要約すると、"
-            f"『{t1}』といった高エンゲージメント投稿が議論の中心であり、全体として好意比率 {pos_pct:.0f}% が優勢です（根拠: [{id1}]）。"
+            f"『{t1}』といった高エンゲージメント投稿が議論の中心であり、全体として好意比率 {pos_pct:.0f}% が優勢です。"
         )
         pairs.append({"topic": label, "qlora_local": qlora_summary, "gemini_api": gemini_summary})
 
@@ -106,7 +105,7 @@ def get_active_summary_model_and_map(df: pd.DataFrame) -> tuple[str, str, dict[s
         active_name = f"QLoRA（採用 {q_wins}回で優勢）"
     else:
         active_key = "qlora_local"
-        active_name = "QLoRA（初期デフォルト）"
+        active_name = "QLoRA"
 
     pairs = build_dynamic_blind_pairs(df)
     summary_map = {p["topic"]: p[active_key] for p in pairs}
@@ -133,7 +132,7 @@ def compute_ab_statistics(logs: list[dict[str, str]]) -> dict[str, Any]:
     prob_q_beats_g = float(np.mean(samples_q > samples_g))
 
     if total == 0:
-        verdict_ja = "未評価（初期デフォルト適用中）"
+        verdict_ja = "未評価"
         action_guide = "【待機】まだ採用履歴がありません。まずは5回ほど良い要約を採用すると傾向が見えてきます。"
     elif total < 5:
         verdict_ja = f"データ収集中（あと {5 - total} 回ほど採用）"
@@ -250,7 +249,7 @@ def generate_highres_png(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
 
     ax0 = axes[0]
     raw_clusters = sorted(int(c) for c in df["cluster"].unique()) if len(df) else []
-    clusters = [c for c in raw_clusters if c != -1] + ([ -1 ] if -1 in raw_clusters else [])
+    clusters = [c for c in raw_clusters if c != -1] + ([-1] if -1 in raw_clusters else [])
     palette = ["#E63946", "#1D4ED8", "#16A34A", "#F97316", "#9333EA", "#06B6D4", "#EC4899", "#84CC16"]
     for idx, cid in enumerate(clusters):
         sub = df[df["cluster"] == cid]
@@ -335,9 +334,9 @@ def generate_pdf_report(df: pd.DataFrame, ab_stats: dict[str, Any]) -> bytes:
 def answer_guide_bot(query: str) -> str:
     q = query.lower()
     if "クラスター" in q or "umap" in q or "散布図" in q or "軸" in q:
-        return "メイン画面では『話題の近さマップ』と『反応マップ』を切替できます。上位コメント表の行をクリックすると返信上位3件とクラスター内容のAI要約全文が表示されます。"
+        return "メイン画面では『話題の近さマップ』と『反応マップ』を切替できます。上位コメント表の行をクリックすると返信上位3件が表示されます。"
     if "pulp" in q or "遺伝" in q or "最適" in q or "代表" in q or "記憶" in q or "推薦" in q:
-        return "パネル2で代表コメントの選出条件（PuLP/GA）とコメント推薦機能の学習をまとめて調整できます。好みを記憶すると次回以降もデフォルト適用されます。"
+        return "パネル2で代表コメントの選出条件とコメント推薦機能の学習をまとめて調整できます。好みを記憶すると次回以降もデフォルト適用されます。"
     if "a/b" in q or "ab" in q or "ベイズ" in q or "要約" in q or "p値" in q or "料金" in q:
         return "パネル1で採用回数が多いモデルが自動でメイン表の『クラスター内容のAI要約モデル』列へ反映されます。無料枠・ローカル処理のため課金は発生しません。"
     if "ペルソナ" in q or "多言語" in q or "海外" in q:
@@ -484,14 +483,13 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
 
     _, active_name, _ = get_active_summary_model_and_map(df)
     st.info(f"下記で採用回数が多い方が自動でメイン表の『クラスター内容のAI要約モデル』列へ切り替わります（現在適用中: `{active_name}`）")
-    st.caption("料金について：QLoRA（独自軽量AI）は無料・ローカル処理、Gemini も無料枠／ローカル代替で動作するため、この画面を使っても利用者に課金は一切発生しません。")
+    st.caption("料金について：QLoRAは無料・ローカル処理、Gemini も無料枠／ローカル代替で動作するため、課金は一切発生しません。")
 
     blind_mode = st.toggle(
         "ブラインドモード（モデル名を隠してモデル X / Y として公平比較する）",
         value=False,
         key="ab_blind_mode",
         on_change=_set_main_panel_ab,
-        help="オンにするとAIの名前を隠して先入観なしで比較できます（統計評価のブラインドA/Bテスト用）。",
     )
 
     pairs = build_dynamic_blind_pairs(df)
@@ -553,7 +551,7 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
     m2.metric("Gemini採用回数", f"{stats['gemini_wins']} 回")
 
     with st.container(border=True):
-        st.markdown("**モデル切替サイン（リード率 ＆ 統計的確証度）**")
+        st.markdown("**モデル切替サイン（リード率 ＆ 統計的信用度）**")
         st.info(f"**運用おすすめアクション:** {stats['action_guide']}")
 
         s1, s2 = st.columns(2)
@@ -569,37 +567,20 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
         with s2:
             if stats["small_sample_warning"]:
                 st.metric(
-                    "現時点のリード率の信用度",
-                    f"p = {stats['binom_p_value']}（厳密二項検定）",
+                    "現時点のリード率の信用度（厳密二項検定）",
+                    f"p = {stats['binom_p_value']}",
                     help="採用10回未満のため厳密二項検定で算出しています。0.05未満になると偶然ではない確証になります。",
                 )
-                st.caption(f"（参考：カイ二乗適合度 p値 = {stats['chi2_p_value']}）")
             else:
                 st.metric(
-                    "現時点のリード率の信用度",
-                    f"p = {stats['chi2_p_value']}（カイ二乗適合度）",
+                    "現時点のリード率の信用度（カイ二乗適合度）",
+                    f"p = {stats['chi2_p_value']}",
                     help="採用10回以上のためカイ二乗適合度検定で算出しています。0.05未満になると偶然ではない確証になります。",
                 )
-                st.caption(f"（参考：厳密二項検定 p値 = {stats['binom_p_value']}）")
             st.caption(
                 "例えるなら：「3回じゃんけんして2回勝っただけなら偶然かも？ でも10回やって8回勝ったら実力だね！」を見極める誤判定ブレーキです。"
                 "0.05 未満になったら『もうまぐれの分析結果じゃないから現時点のリード率を信用して良い』サインになります。"
             )
-
-        top_label = df["cluster_label"].mode().iloc[0] if "cluster_label" in df.columns and len(df) else "ライブ演出"
-        sdxl_prompt = (
-            f"anime key visual concept art inspired by '{top_label}', "
-            "cinematic stage lighting, elegant Japanese traditional motif accents, "
-            "high detail, vibrant crowd energy, masterpiece, 8k"
-        )
-        st.text_area(
-            "Colab SDXL コンセプトビジュアル用プロンプト（Phase 5 将来拡張）",
-            value=sdxl_prompt,
-            height=70,
-        )
-        st.caption(
-            "補足：一番盛り上がっている話題をもとに、画像生成AI（Google Colab の Stable Diffusion XL）で企画書の表紙やイメージ画を作りたいときにコピペして使える英語の指示文です。使わなくても通常の分析には影響しません。"
-        )
 
 
 def render_ab_report_tab(df: pd.DataFrame) -> None:
