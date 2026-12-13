@@ -85,6 +85,16 @@ def _parse_exclude_terms(raw_query: str) -> list[str]:
     return [t.strip() for t in cleaned.split() if len(t.strip()) >= 2]
 
 
+def _get_gemini_api_key_silent() -> str:
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key:
+        try:
+            key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+        except Exception:
+            key = ""
+    return key
+
+
 def _has_youtube_source(df: pd.DataFrame) -> bool:
     if len(df) == 0:
         return False
@@ -102,6 +112,29 @@ def _has_youtube_source(df: pd.DataFrame) -> bool:
     has_title = "source_title" in df.columns and df["source_title"].dropna().astype(str).str.strip().ne("").any()
     has_url = "video_url" in df.columns and df["video_url"].dropna().astype(str).str.strip().ne("").any()
     return bool(has_title or has_url)
+
+
+def _build_source_videos_table(df: pd.DataFrame) -> pd.DataFrame:
+    if len(df) == 0 or not _has_youtube_source(df):
+        return pd.DataFrame()
+    work = df.copy()
+    for col in ("source_title", "channel_title", "video_url"):
+        if col not in work.columns:
+            work[col] = ""
+        work[col] = work[col].fillna("").astype(str)
+    grouped = (
+        work.groupby(["source_title", "channel_title", "video_url"], dropna=False)
+        .agg(取得親コメント数=("text", "count"), いいね合計=("like_count", "sum"))
+        .reset_index()
+        .sort_values(["取得親コメント数", "いいね合計"], ascending=[False, False])
+    )
+    return grouped.rename(
+        columns={
+            "source_title": "動画タイトル",
+            "channel_title": "チャンネル名",
+            "video_url": "動画URL",
+        }
+    )
 
 
 def _attach_video_meta(target_df: pd.DataFrame, source_df: pd.DataFrame) -> pd.DataFrame:
@@ -300,9 +333,9 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
     rng = np.random.default_rng(7)
     base_day = datetime.date(2026, 11, 25)
     sample_videos = [
-        ("公式PV：三冠ストーリー特別映像", "ぱかチューブっ！", "https://www.youtube.com/watch?v=DEMO_VID_01"),
-        ("新育成シナリオ＆ガチャ最新情報まとめ", "ぱかチューブっ！", "https://www.youtube.com/watch?v=DEMO_VID_02"),
-        ("7thイベント ライブダイジェスト映像", "ぱかチューブっ！", "https://www.youtube.com/watch?v=DEMO_VID_03"),
+        ("公式PV：三冠ストーリー特別映像", "ぱかチューブっ！", "[https://www.youtube.com/watch?v=DEMO_VID_01](https://www.youtube.com/watch?v=DEMO_VID_01)"),
+        ("新育成シナリオ＆ガチャ最新情報まとめ", "ぱかチューブっ！", "[https://www.youtube.com/watch?v=DEMO_VID_02](https://www.youtube.com/watch?v=DEMO_VID_02)"),
+        ("7thイベント ライブダイジェスト映像", "ぱかチューブっ！", "[https://www.youtube.com/watch?v=DEMO_VID_03](https://www.youtube.com/watch?v=DEMO_VID_03)"),
     ]
     records = [
         {
@@ -640,7 +673,7 @@ def render_fast_path_sidebar() -> None:
 
     service_url = st.session_state.get(
         "cloud_run_url",
-        os.getenv("CLOUD_RUN_URL", "https://youtube-fast-path-service-643940969500.us-central1.run.app"),
+        os.getenv("CLOUD_RUN_URL", "[https://youtube-fast-path-service-643940969500.us-central1.run.app](https://youtube-fast-path-service-643940969500.us-central1.run.app)"),
     )
     id_token = st.session_state.get("cloud_run_token", "")
     yt_api_key = st.session_state.get("dev_yt_key", os.getenv("YOUTUBE_API_KEY", ""))
@@ -651,17 +684,17 @@ def render_fast_path_sidebar() -> None:
             pass
 
     if selected_mode.startswith("YouTube"):
-        placeholder = "https://www.youtube.com/@..." if "チャンネル" in selected_mode else "例: ウマ娘 ライブ 演出"
+        placeholder = "[https://www.youtube.com/](https://www.youtube.com/)@..." if "チャンネル" in selected_mode else "例: ウマ娘 ライブ 演出"
         target_input = st.sidebar.text_input("対象URL または 検索キーワード", placeholder=placeholder, key="yt_target_input")
         has_target = bool(target_input.strip())
         has_yt_key = bool(yt_api_key.strip())
 
         with st.sidebar.expander("取得規模の調整（既定: 最大360件）", expanded=False):
             yt_max_videos = st.slider("対象動画本数", 3, 10, 6, key="yt_max_videos")
-            yt_max_comments = st.slider("1動画あたりコメント上限", 20, 100, 60, step=10, key="yt_max_comments")
+            yt_max_comments = st.slider("1動画あたり親コメント上限", 20, 100, 60, step=10, key="yt_max_comments")
             est_max = yt_max_videos * yt_max_comments
             est_units = 100 + yt_max_videos
-            st.caption(f"最大 {est_max:,} 件 / 無料クォータ消費目安: 約 {est_units} ユニット（1日上限の約 {est_units / 100:.1f}%）")
+            st.caption(f"最大 {est_max:,} 件（評価順） / 無料クォータ消費目安: 約 {est_units} ユニット（1日上限の約 {est_units / 100:.1f}%）")
 
         col_a, col_b = st.sidebar.columns(2)
         with col_a:
@@ -670,6 +703,8 @@ def render_fast_path_sidebar() -> None:
             run_direct = st.button("API 直接取得", width="stretch", disabled=not (has_target and has_yt_key))
         if not has_target:
             st.sidebar.caption("URL またはキーワードを入力すると実行ボタンが有効になります。")
+        elif not has_yt_key:
+            st.sidebar.caption("※ API直接取得を使うには最下部の「開発者・高度な接続設定」でYouTube APIキーを入力してください。")
 
         if run_cloud:
             with st.spinner("Cloud Run Fast Path を実行中..."):
@@ -681,7 +716,7 @@ def render_fast_path_sidebar() -> None:
                 st.sidebar.warning(msg)
 
         if run_direct:
-            with st.spinner(f"YouTube Data API v3 からコメント＆返信を取得中（最大 {yt_max_videos} 動画 × {yt_max_comments} 件）..."):
+            with st.spinner(f"YouTube Data API v3 から親コメント＆返信を取得中（最大 {yt_max_videos} 動画 × {yt_max_comments} 件）..."):
                 df_new, msg = fetch_youtube_comments_with_replies(
                     selected_mode,
                     target_input,
@@ -858,7 +893,7 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
 
 
 def render_sidebar_developer_settings() -> None:
-    default_url = os.getenv("CLOUD_RUN_URL", "https://youtube-fast-path-service-643940969500.us-central1.run.app")
+    default_url = os.getenv("CLOUD_RUN_URL", "[https://youtube-fast-path-service-643940969500.us-central1.run.app](https://youtube-fast-path-service-643940969500.us-central1.run.app)")
     default_yt_key = os.getenv("YOUTUBE_API_KEY", "")
     if not default_yt_key:
         try:
@@ -876,7 +911,12 @@ def render_sidebar_developer_settings() -> None:
         service_url = st.text_input("Cloud Run URL", value=default_url, key="dev_cloud_run_url")
         id_token = st.text_input("Bearer トークン (任意)", type="password", key="dev_bearer_token")
         yt_api_key = st.text_input("YouTube Data API v3 キー (任意)", value=default_yt_key, type="password", key="dev_yt_key")
-        st.caption(f"Cloud Run: `{'設定済み' if service_url.strip() else '未設定'}` / YouTube鍵: `{'設定済み' if yt_api_key.strip() else '未設定'}`")
+        backend_lbl = st.session_state.get("last_embedding_backend", "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)")
+        st.caption(
+            f"Cloud Run: `{'設定済み' if service_url.strip() else '未設定'}` / "
+            f"YouTube鍵: `{'設定済み' if yt_api_key.strip() else '未設定'}`\n"
+            f"文脈ベクトル: `{backend_lbl}`"
+        )
 
         if st.button("MLOps ルーター状態を取得", width="stretch", key="btn_mlops_status"):
             headers = {"Authorization": f"Bearer {id_token}"} if id_token.strip() else {}
@@ -1369,13 +1409,18 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         return filtered
 
     exclude_terms = st.session_state.get("active_exclude_terms", [])
+    gemini_key = _get_gemini_api_key_silent()
     with st.spinner("コメントのクラスターを計算中..."):
         working_df = recluster_with_constraints(
             filtered,
             n_clusters=int(cp["n_clusters"]),
             min_similarity=float(cp["min_sim"]),
             exclude_terms=exclude_terms,
+            gemini_api_key=gemini_key,
         )
+    st.session_state["last_embedding_backend"] = working_df.attrs.get(
+        "embedding_backend", "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)"
+    )
 
     all_cluster_ids = sort_cluster_ids_special_last(working_df["cluster"].unique().tolist())
     per_cluster_kws: dict[int, list[str]] = {}
@@ -1419,11 +1464,29 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     )
     show_yt_meta = _has_youtube_source(working_df)
 
+    # YouTube取得時のみ：取得元動画の一覧（折りたたみ）
+    if show_yt_meta:
+        vid_tbl = _build_source_videos_table(working_df)
+        if len(vid_tbl) > 0:
+            with st.expander(f"取得元動画の一覧（{len(vid_tbl)}本・計{len(working_df):,}件）", expanded=False):
+                st.dataframe(
+                    vid_tbl,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "動画タイトル": st.column_config.TextColumn(width="large"),
+                        "チャンネル名": st.column_config.TextColumn(width="medium"),
+                        "取得親コメント数": st.column_config.NumberColumn(width="small"),
+                        "いいね合計": st.column_config.NumberColumn(width="small"),
+                        "動画URL": st.column_config.LinkColumn("動画URL", display_text="動画を開く", width="small"),
+                    },
+                )
+
     fb, apply_learning, active_cids = _get_learning_controls()
     comment_boost = compute_learning_comment_boost(working_df, island_feedback=fb, apply_learning=apply_learning, active_feedback_clusters=active_cids)
     has_active_boost = bool(apply_learning and len(active_cids) > 0 and float(comment_boost.max() if len(comment_boost) else 0.0) > 0.0)
 
-    # 1. 上位エンゲージメントコメント (行クリックで返信上位3件)
+    # 1. 上位エンゲージメントコメント (行クリックで返信上位3件 ＋ 末尾に全クラスターいいね上位3件)
     _, _, summary_map = get_active_summary_model_and_map(working_df)
     st.subheader("上位エンゲージメントコメント (行クリックで返信上位3件)")
 
@@ -1437,8 +1500,18 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     else:
         ranked = _sort_df_cluster_order(ranked)
 
+    # 全クラスターの中で最もいいね数が多かった上位3コメントを末尾へ追加
+    ranked["_orig_cluster_label"] = ranked["cluster_label"].astype(str)
+    overall_top3 = ranked_base.sort_values("like_count", ascending=False).head(3).copy()
+    if len(overall_top3) > 0:
+        overall_top3["_orig_cluster_label"] = overall_top3["cluster_label"].astype(str)
+        overall_top3["cluster_label"] = [
+            f"【全体TOP{i}】{lbl}" for i, lbl in enumerate(overall_top3["_orig_cluster_label"], start=1)
+        ]
+        ranked = pd.concat([ranked, overall_top3], ignore_index=True)
+
     ranked_view = ranked.copy()
-    ranked_view["ai_summary"] = [summary_map.get(str(lbl), "-") for lbl in ranked_view["cluster_label"].astype(str)]
+    ranked_view["ai_summary"] = [summary_map.get(str(lbl), "-") for lbl in ranked_view["_orig_cluster_label"].astype(str)]
 
     base_cols = ["cluster_label", "text", "ai_summary", "like_count", "reply_count", "pos_neg_ratio"]
     if show_yt_meta:
@@ -1462,11 +1535,11 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     }
     table_event = st.dataframe(
         ranked_view[display_cols].rename(columns=rename_map),
-        width="stretch", height=320, hide_index=True, on_select="rerun", selection_mode="single-row", key="top_comments_table",
+        width="stretch", height=340, hide_index=True, on_select="rerun", selection_mode="single-row", key="top_comments_table",
         column_config={
             "クラスターラベル": st.column_config.TextColumn(
                 width="small",
-                help="似ているコメントをまとめた話題グループ名です（例：『クラスター1: ライブ・演出』）。",
+                help="似ているコメントをまとめた話題グループ名です。末尾に全クラスター中のいいね上位3件（【全体TOP1〜3】）を配置しています。",
             ),
             "コメント本文": st.column_config.TextColumn(
                 width="medium",

@@ -6,10 +6,12 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy.sparse import hstack
 from sklearn.cluster import KMeans
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.preprocessing import normalize
 
 POS_LEXICON = {
     "最高": 1.0, "神": 1.0, "神回": 1.0, "神曲": 1.0, "鳥肌": 1.0, "泣いた": 0.9, "泣く": 0.8, "泣ける": 0.8,
@@ -56,7 +58,7 @@ DATETIME_CANDIDATE_COLS = (
 COMMON_STOP_WORDS = {
     "こと", "もの", "これ", "それ", "あれ", "よう", "感じ", "動画", "コメント",
     "https", "http", "さん", "本当", "ほんと", "マジ", "めっちゃ", "すぎ", "すぎる",
-    "www", "ｗｗ", "今回", "自分", "みんな", "とこ", "ところ", "やつ", "感じ",
+    "www", "ｗｗ", "今回", "自分", "みんな", "とこ", "ところ", "やつ",
     "する", "して", "した", "なる", "ある", "いる", "ない", "いい", "良い",
     "the", "and", "for", "that", "this", "with", "from", "just", "very",
 }
@@ -94,11 +96,110 @@ def _is_excluded_token(token: str, exclude_set: set[str]) -> bool:
 
 
 def _tokenize_japanese_words(text: str, exclude_set: set[str] | None = None) -> list[str]:
-    """形態素解析ライブラリ不要で高速動作する単語ベース抽出器（カタカナ・漢字・英単語・用言語幹）"""
     cleaned = _clean_text_for_nlp(text)
     raw_tokens = re.findall(r"[ァ-ヶー]{2,}|[一-龥]{2,}|[A-Za-z]{3,}", cleaned)
     ex = exclude_set or set()
     return [w for w in raw_tokens if not _is_excluded_token(w, ex)]
+
+
+def _try_gemini_embeddings(texts: list[str], api_key: str | None) -> np.ndarray | None:
+    """GEMINI_API_KEY が利用可能な場合のみ裏方で Gemini Embedding を取得する（失敗時は None）"""
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return None
+    key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+    if not key or len(texts) == 0 or len(texts) > 600:
+        return None
+    try:
+        from google import genai  # type: ignore
+
+        client = genai.Client(api_key=key)
+        all_vecs: list[list[float]] = []
+        batch_size = 100
+        for i in range(0, len(texts), batch_size):
+            batch = [t[:400] if t.strip() else " " for t in texts[i : i + batch_size]]
+            resp = client.models.embed_content(model="text-embedding-004", contents=batch)
+            embs = getattr(resp, "embeddings", None)
+            if not embs or len(embs) != len(batch):
+                return None
+            for emb in embs:
+                vals = getattr(emb, "values", None)
+                if not vals:
+                    return None
+                all_vecs.append(list(vals))
+        arr = np.asarray(all_vecs, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] != len(texts):
+            return None
+        return normalize(arr, norm="l2")
+    except Exception:
+        return None
+
+
+def _build_dense_semantic_vectors(
+    cleaned_texts: list[str],
+    exclude_set: set[str],
+    n_clusters: int,
+    gemini_api_key: str | None = None,
+) -> tuple[np.ndarray, str]:
+    """Gemini Embedding を優先し、未設定・失敗時は ハイブリッドTF-IDF + SVD + L2正規化 へフォールバック"""
+    gemini_vecs = _try_gemini_embeddings(cleaned_texts, gemini_api_key)
+    if gemini_vecs is not None:
+        return gemini_vecs, "Gemini Embedding API (text-embedding-004)"
+
+    n = len(cleaned_texts)
+    mats = []
+
+    try:
+        word_docs = [" ".join(_tokenize_japanese_words(t, exclude_set=exclude_set)) for t in cleaned_texts]
+        non_empty_ratio = sum(1 for d in word_docs if d.strip()) / max(1, n)
+        if non_empty_ratio >= 0.35:
+            max_df_val = 0.55 if n >= 20 else 0.90
+            min_df_val = 2 if n >= 30 else 1
+            w_vec = TfidfVectorizer(
+                token_pattern=r"(?u)\b\S+\b",
+                max_df=max_df_val,
+                min_df=min_df_val,
+                sublinear_tf=True,
+                max_features=1200,
+            )
+            w_mat = w_vec.fit_transform(word_docs)
+            if w_mat.shape[1] >= 2:
+                mats.append(w_mat)
+    except ValueError:
+        pass
+
+    try:
+        c_vec = TfidfVectorizer(
+            analyzer="char_wb",
+            ngram_range=(2, 3),
+            max_df=0.80 if n >= 20 else 1.0,
+            min_df=2 if n >= 30 else 1,
+            sublinear_tf=True,
+            max_features=800,
+        )
+        c_mat = c_vec.fit_transform(cleaned_texts)
+        if c_mat.shape[1] >= 2:
+            weight = 0.45 if mats else 1.0
+            mats.append(c_mat * weight)
+    except ValueError:
+        pass
+
+    if not mats:
+        fallback_vec = TfidfVectorizer(analyzer="char", ngram_range=(2, 3), max_features=600)
+        combined = fallback_vec.fit_transform(cleaned_texts)
+    elif len(mats) == 1:
+        combined = mats[0]
+    else:
+        combined = hstack(mats).tocsr()
+
+    max_rank = min(24, combined.shape[1] - 1, n - 1)
+    if max_rank >= 2:
+        svd = TruncatedSVD(n_components=max_rank, random_state=42)
+        dense = svd.fit_transform(combined)
+        dense = normalize(dense, norm="l2")
+    else:
+        dense = normalize(combined.toarray(), norm="l2")
+
+    return np.asarray(dense, dtype=np.float32), "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)"
 
 
 def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
@@ -214,7 +315,6 @@ def _compute_ctfidf_cluster_keywords(
     top_n: int = 3,
     exclude_terms: list[str] | None = None,
 ) -> dict[int, list[str]]:
-    """c-TF-IDF により各クラスター固有の上位語を算出し、他クラスターとの重複を抑止する"""
     ex_set = _normalize_exclude_terms(exclude_terms)
     normal_cids = [c for c in sort_cluster_ids_special_last(df["cluster"].unique().tolist()) if c != -1]
     if not normal_cids:
@@ -236,7 +336,6 @@ def _compute_ctfidf_cluster_keywords(
 
     avg_tokens = float(np.mean(total_tokens_per_cluster)) if total_tokens_per_cluster else 1.0
 
-    # 各クラスターの c-TF-IDF スコア計算
     scored_by_cluster: dict[int, list[tuple[str, float]]] = {}
     for cid in normal_cids:
         cnt = cluster_counters[cid]
@@ -244,14 +343,12 @@ def _compute_ctfidf_cluster_keywords(
         for word, tf_c in cnt.items():
             tf_all = max(1, global_counts[word])
             idf = float(np.log1p(avg_tokens / tf_all))
-            # 複数クラスターに跨る語より、特定クラスターに集中する語を強く優遇
             concentration = tf_c / tf_all
             score = tf_c * idf * (0.5 + concentration)
             scores.append((word, score))
         scores.sort(key=lambda x: x[1], reverse=True)
         scored_by_cluster[cid] = scores
 
-    # 他クラスターで既出の語を極力避けて top_n 語を選出
     used_words: set[str] = set()
     result: dict[int, list[str]] = {}
     for cid in normal_cids:
@@ -274,7 +371,6 @@ def _compute_ctfidf_cluster_keywords(
 
 
 def sort_cluster_ids_special_last(cluster_ids: list[int]) -> list[int]:
-    """通常クラスターを昇順、特殊クラスター（-1）を末尾に並べる"""
     normal = sorted(int(c) for c in cluster_ids if int(c) != -1)
     special = [int(c) for c in cluster_ids if int(c) == -1]
     return normal + special
@@ -286,7 +382,6 @@ def apply_keyword_island_labels(
     per_cluster_keywords: dict[int, list[str]] | None = None,
     exclude_terms: list[str] | None = None,
 ) -> pd.DataFrame:
-    """表示ラベルを『クラスター1: 固有語1・固有語2・固有語3』形式（c-TF-IDF、-1は特殊クラスター）に統一する"""
     out = df.copy()
     if len(out) == 0 or "cluster" not in out.columns:
         return out
@@ -351,6 +446,8 @@ def _describe_pole_specifically(sub_df: pd.DataFrame, uniq_kws: list[str], role_
 
 
 def _try_gemini_axis_phrase(left_samples: list[str], right_samples: list[str]) -> tuple[str, str] | None:
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return None
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         return None
@@ -487,6 +584,7 @@ def recluster_with_constraints(
     n_clusters: int = 5,
     min_similarity: float = 0.05,
     exclude_terms: list[str] | None = None,
+    gemini_api_key: str | None = None,
 ) -> pd.DataFrame:
     out = df.copy().reset_index(drop=True)
     n = len(out)
@@ -499,40 +597,22 @@ def recluster_with_constraints(
         out["cluster"] = 0
         out["context_similarity"] = 1.0
         out["cluster_label"] = "クラスター1: 少量トピック"
+        out.attrs["embedding_backend"] = "少量データ直接配置"
         return out
 
     ex_set = _normalize_exclude_terms(exclude_terms)
     cleaned_texts = [_clean_text_for_nlp(t) for t in out["text"].astype(str).tolist()]
 
-    # 単語ベース TF-IDF（共通語 max_df 除外＋検索語除外）を優先し、語彙不足時のみ char n-gram へ安全フォールバック
-    tfidf = None
-    try:
-        word_docs = [" ".join(_tokenize_japanese_words(t, exclude_set=ex_set)) for t in cleaned_texts]
-        non_empty_ratio = sum(1 for d in word_docs if d.strip()) / max(1, n)
-        if non_empty_ratio >= 0.4:
-            max_df_val = 0.55 if n >= 20 else 0.90
-            min_df_val = 2 if n >= 30 else 1
-            vec = TfidfVectorizer(
-                token_pattern=r"(?u)\b\S+\b",
-                max_df=max_df_val,
-                min_df=min_df_val,
-                sublinear_tf=True,
-                max_features=1200,
-            )
-            cand = vec.fit_transform(word_docs)
-            if cand.shape[1] >= max(3, int(n_clusters)):
-                tfidf = cand
-    except ValueError:
-        tfidf = None
+    dense_vecs, backend_name = _build_dense_semantic_vectors(
+        cleaned_texts,
+        exclude_set=ex_set,
+        n_clusters=int(n_clusters),
+        gemini_api_key=gemini_api_key,
+    )
 
-    if tfidf is None:
-        fallback_vec = TfidfVectorizer(analyzer="char", ngram_range=(2, 3), max_features=600)
-        tfidf = fallback_vec.fit_transform(cleaned_texts)
-
-    n_comp = min(2, tfidf.shape[1] - 1, n - 1)
-    if n_comp >= 2:
-        svd = TruncatedSVD(n_components=2, random_state=42)
-        coords = svd.fit_transform(tfidf)
+    if dense_vecs.shape[1] >= 2 and n >= 3:
+        svd_2d = TruncatedSVD(n_components=2, random_state=42)
+        coords = svd_2d.fit_transform(dense_vecs)
         out["umap_x"] = np.round(coords[:, 0] * 3.5, 4)
         out["umap_y"] = np.round(coords[:, 1] * 3.5, 4)
     else:
@@ -541,21 +621,23 @@ def recluster_with_constraints(
 
     k = max(2, min(int(n_clusters), n))
     km = KMeans(n_clusters=k, random_state=42, n_init=10)
-    raw_labels = km.fit_predict(tfidf)
+    raw_labels = km.fit_predict(dense_vecs)
 
-    dense_centroids = km.cluster_centers_
+    centroids_norm = normalize(km.cluster_centers_, norm="l2")
     sims = np.zeros(n, dtype=float)
     final_labels = raw_labels.copy()
     for i in range(n):
         c = raw_labels[i]
-        sim_val = float(cosine_similarity(tfidf[i], dense_centroids[c].reshape(1, -1))[0, 0])
-        sims[i] = round(sim_val, 3)
+        sim_val = float(cosine_similarity(dense_vecs[i].reshape(1, -1), centroids_norm[c].reshape(1, -1))[0, 0])
+        sims[i] = round(max(0.0, sim_val), 3)
         if sim_val < float(min_similarity):
             final_labels[i] = -1
 
     out["context_similarity"] = sims
     out["cluster"] = final_labels
-    return apply_keyword_island_labels(out, exclude_terms=exclude_terms)
+    out = apply_keyword_island_labels(out, exclude_terms=exclude_terms)
+    out.attrs["embedding_backend"] = backend_name
+    return out
 
 
 def select_top_comments_balanced(
@@ -563,7 +645,6 @@ def select_top_comments_balanced(
     top_n: int = 15,
     min_per_cluster: int = 1,
 ) -> pd.DataFrame:
-    """上位エンゲージメントコメント抽出において、各クラスターから min_per_cluster 件以上を保証して返す"""
     if len(df) == 0:
         return df.copy()
     if "cluster" not in df.columns:
@@ -602,7 +683,6 @@ def parse_top_replies(raw_replies: Any, max_n: int = 3) -> list[dict[str, Any]]:
 
 
 def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
-    """文字数・感嘆符・タイムスタンプ・返信数・文脈極性に基づき投稿スタイルを客観分類"""
     out = df.copy()
     if len(out) == 0:
         out["posting_style"] = []
