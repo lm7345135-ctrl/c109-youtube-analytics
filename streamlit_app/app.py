@@ -78,8 +78,14 @@ def _strip_parens(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _parse_exclude_terms(raw_query: str) -> list[str]:
+    if not raw_query or "http" in raw_query.lower():
+        return []
+    cleaned = raw_query.replace(" ", " ").replace("#", " ").replace("＃", " ")
+    return [t.strip() for t in cleaned.split() if len(t.strip()) >= 2]
+
+
 def _has_youtube_source(df: pd.DataFrame) -> bool:
-    """YouTubeデータであり、かつ元動画情報（タイトルまたはURL）が存在するときのみ True"""
     if len(df) == 0:
         return False
     if "platform" in df.columns:
@@ -99,7 +105,6 @@ def _has_youtube_source(df: pd.DataFrame) -> bool:
 
 
 def _attach_video_meta(target_df: pd.DataFrame, source_df: pd.DataFrame) -> pd.DataFrame:
-    """最適化結果などで元動画列が落ちた場合に comment_id 経由で安全に補完する"""
     out = target_df.copy()
     meta_cols = [c for c in ("platform", "source_title", "channel_title", "video_url") if c in source_df.columns]
     missing = [c for c in meta_cols if c not in out.columns]
@@ -110,7 +115,6 @@ def _attach_video_meta(target_df: pd.DataFrame, source_df: pd.DataFrame) -> pd.D
 
 
 def _format_video_citation_md(row: pd.Series) -> str:
-    """1行分の元動画引用（タイトル・チャンネル名・URLリンク）を Markdown 文字列で返す"""
     title = str(row.get("source_title", "") or "").strip()
     channel = str(row.get("channel_title", "") or "").strip()
     url = str(row.get("video_url", "") or "").strip()
@@ -652,6 +656,13 @@ def render_fast_path_sidebar() -> None:
         has_target = bool(target_input.strip())
         has_yt_key = bool(yt_api_key.strip())
 
+        with st.sidebar.expander("取得規模の調整（既定: 最大360件）", expanded=False):
+            yt_max_videos = st.slider("対象動画本数", 3, 10, 6, key="yt_max_videos")
+            yt_max_comments = st.slider("1動画あたりコメント上限", 20, 100, 60, step=10, key="yt_max_comments")
+            est_max = yt_max_videos * yt_max_comments
+            est_units = 100 + yt_max_videos
+            st.caption(f"最大 {est_max:,} 件 / 無料クォータ消費目安: 約 {est_units} ユニット（1日上限の約 {est_units / 100:.1f}%）")
+
         col_a, col_b = st.sidebar.columns(2)
         with col_a:
             run_cloud = st.button("Cloud Run 実行", type="primary", width="stretch", disabled=not has_target)
@@ -670,11 +681,18 @@ def render_fast_path_sidebar() -> None:
                 st.sidebar.warning(msg)
 
         if run_direct:
-            with st.spinner("YouTube Data API v3 からコメント＆返信を取得中..."):
-                df_new, msg = fetch_youtube_comments_with_replies(selected_mode, target_input, yt_api_key)
+            with st.spinner(f"YouTube Data API v3 からコメント＆返信を取得中（最大 {yt_max_videos} 動画 × {yt_max_comments} 件）..."):
+                df_new, msg = fetch_youtube_comments_with_replies(
+                    selected_mode,
+                    target_input,
+                    yt_api_key,
+                    max_videos=int(yt_max_videos),
+                    max_comments_per_video=int(yt_max_comments),
+                )
             if not df_new.empty:
                 st.session_state["active_override_df"] = _normalize_cluster_df(df_new)
                 st.session_state["active_override_note"] = f"{_strip_parens(selected_mode)}｜{msg}"
+                st.session_state["active_exclude_terms"] = _parse_exclude_terms(target_input)
                 st.sidebar.success(msg)
                 st.rerun()
             else:
@@ -687,6 +705,7 @@ def render_fast_path_sidebar() -> None:
             if not df_x.empty:
                 st.session_state["active_override_df"] = _normalize_cluster_df(df_x)
                 st.session_state["active_override_note"] = f"{_strip_parens(selected_mode)}｜{msg}"
+                st.session_state["active_exclude_terms"] = _parse_exclude_terms(x_query)
                 st.sidebar.success(msg)
             else:
                 st.sidebar.error(msg)
@@ -694,12 +713,14 @@ def render_fast_path_sidebar() -> None:
     if st.sidebar.button("返信・期間フィルタ付きサンプルで体験", width="stretch", key="btn_load_reply_sample"):
         st.session_state["active_override_df"] = build_sample_dataset_with_replies()
         st.session_state["active_override_note"] = "体験用サンプル（YouTube引用・返信上位3件・投稿日時付き・15件）"
+        st.session_state["active_exclude_terms"] = []
         st.rerun()
 
     if "active_override_df" in st.session_state:
         if st.sidebar.button("初期の蓄積実データへ戻す", width="stretch"):
             del st.session_state["active_override_df"]
             del st.session_state["active_override_note"]
+            st.session_state["active_exclude_terms"] = []
             st.rerun()
 
 
@@ -875,7 +896,6 @@ def render_sidebar_developer_settings() -> None:
 
 
 def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Series | None = None) -> None:
-    """パネル2：代表コメント表（YouTube時は元動画情報付き）を先に表示し、その下にスライダー調整・記憶学習を配置"""
     st.info("そのクラスターの特徴を代表するようなコメントを選定するために必要なスライダー条件値と、コメント推薦機能の学習を決めるタブです。")
 
     tab_sel, tab_rec = st.tabs(
@@ -1147,8 +1167,7 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
                 st.rerun()
 
 
-def render_style_and_flow_section(df: pd.DataFrame) -> None:
-    """パネル3：投稿スタイル・感情比較 ＆ 排他3区分による会話の流れ（YouTube時は元動画引用付き）"""
+def render_style_and_flow_section(df: pd.DataFrame, exclude_terms: list[str] | None = None) -> None:
     styled_df = classify_posting_styles(df)
     if len(styled_df) == 0:
         st.caption("対象コメントがありません。")
@@ -1206,7 +1225,7 @@ def render_style_and_flow_section(df: pd.DataFrame) -> None:
         def _stage_heading(stage_sub: pd.DataFrame) -> str:
             if len(stage_sub) == 0:
                 return "（該当コメントなし）"
-            kws = extract_stage_keywords(stage_sub["text"].tolist(), top_n=3)
+            kws = extract_stage_keywords(stage_sub["text"].tolist(), top_n=3, exclude_terms=exclude_terms)
             return "・".join(kws) if kws else "（短文・記号中心）"
 
         s1, arr1, s2, arr2, s3 = st.columns([3, 0.3, 3, 0.3, 3])
@@ -1349,8 +1368,14 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         st.warning("条件に一致するコメントがありません。フィルタ条件を緩めてください。")
         return filtered
 
+    exclude_terms = st.session_state.get("active_exclude_terms", [])
     with st.spinner("コメントのクラスターを計算中..."):
-        working_df = recluster_with_constraints(filtered, n_clusters=int(cp["n_clusters"]), min_similarity=float(cp["min_sim"]))
+        working_df = recluster_with_constraints(
+            filtered,
+            n_clusters=int(cp["n_clusters"]),
+            min_similarity=float(cp["min_sim"]),
+            exclude_terms=exclude_terms,
+        )
 
     all_cluster_ids = sort_cluster_ids_special_last(working_df["cluster"].unique().tolist())
     per_cluster_kws: dict[int, list[str]] = {}
@@ -1386,7 +1411,12 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         st.warning("個別単語に一致するコメントがありません。")
         return working_df
 
-    working_df = apply_keyword_island_labels(working_df, global_keywords=active_global_kws, per_cluster_keywords=per_cluster_kws)
+    working_df = apply_keyword_island_labels(
+        working_df,
+        global_keywords=active_global_kws,
+        per_cluster_keywords=per_cluster_kws,
+        exclude_terms=exclude_terms,
+    )
     show_yt_meta = _has_youtube_source(working_df)
 
     fb, apply_learning, active_cids = _get_learning_controls()
@@ -1608,7 +1638,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         "3. クラスター別・傾向比較 ＆ 会話の流れ",
         expanded=(st.session_state.get("active_main_panel") == "discover"),
     ):
-        render_style_and_flow_section(working_df)
+        render_style_and_flow_section(working_df, exclude_terms=exclude_terms)
 
     return working_df
 

@@ -53,6 +53,53 @@ DATETIME_CANDIDATE_COLS = (
     "date",
 )
 
+COMMON_STOP_WORDS = {
+    "こと", "もの", "これ", "それ", "あれ", "よう", "感じ", "動画", "コメント",
+    "https", "http", "さん", "本当", "ほんと", "マジ", "めっちゃ", "すぎ", "すぎる",
+    "www", "ｗｗ", "今回", "自分", "みんな", "とこ", "ところ", "やつ", "感じ",
+    "する", "して", "した", "なる", "ある", "いる", "ない", "いい", "良い",
+    "the", "and", "for", "that", "this", "with", "from", "just", "very",
+}
+
+
+def _clean_text_for_nlp(text: str) -> str:
+    """YouTube・X 共通のノイズ（URL・メンション・RT・ハッシュ記号）を特徴量計算前に除去する"""
+    s = str(text)
+    s = re.sub(r"https?://\S+", " ", s)
+    s = re.sub(r"@[A-Za-z0-9_]+", " ", s)
+    s = re.sub(r"\bRT\b", " ", s, flags=re.IGNORECASE)
+    s = s.replace("#", " ").replace("＃", " ")
+    return s.strip()
+
+
+def _normalize_exclude_terms(exclude_terms: list[str] | None) -> set[str]:
+    terms: set[str] = set()
+    for raw in (exclude_terms or []):
+        cleaned = str(raw).replace("#", " ").replace("＃", " ").replace(" ", " ").strip()
+        for part in cleaned.split():
+            p = part.strip().lower()
+            if len(p) >= 2:
+                terms.add(p)
+    return terms
+
+
+def _is_excluded_token(token: str, exclude_set: set[str]) -> bool:
+    low = token.lower()
+    if low in COMMON_STOP_WORDS:
+        return True
+    for ex in exclude_set:
+        if low == ex or (len(ex) >= 3 and (low in ex or ex in low)):
+            return True
+    return False
+
+
+def _tokenize_japanese_words(text: str, exclude_set: set[str] | None = None) -> list[str]:
+    """形態素解析ライブラリ不要で高速動作する単語ベース抽出器（カタカナ・漢字・英単語・用言語幹）"""
+    cleaned = _clean_text_for_nlp(text)
+    raw_tokens = re.findall(r"[ァ-ヶー]{2,}|[一-龥]{2,}|[A-Za-z]{3,}", cleaned)
+    ex = exclude_set or set()
+    return [w for w in raw_tokens if not _is_excluded_token(w, ex)]
+
 
 def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
     s = str(text).strip()
@@ -147,20 +194,83 @@ def enrich_sentiment_columns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def extract_stage_keywords(texts: list[str], top_n: int = 4) -> list[str]:
-    tokens = []
+def extract_stage_keywords(texts: list[str], top_n: int = 4, exclude_terms: list[str] | None = None) -> list[str]:
+    ex_set = _normalize_exclude_terms(exclude_terms)
+    tokens: list[str] = []
     for t in texts:
-        tokens.extend(re.findall(r"[ァ-ヶー]{2,}|[一-龥]{2,}|[A-Za-z]{4,}", str(t)))
-    stop = {"こと", "もの", "これ", "それ", "よう", "感じ", "動画", "コメント", "https", "http", "さん", "本当"}
-    filtered = [w for w in tokens if w.lower() not in stop]
-    if not filtered:
+        tokens.extend(_tokenize_japanese_words(str(t), exclude_set=ex_set))
+    if not tokens:
         return []
-    return [w for w, _ in Counter(filtered).most_common(top_n)]
+    return [w for w, _ in Counter(tokens).most_common(top_n)]
 
 
-def _top_keyword_label(texts: list[str]) -> str:
-    kws = extract_stage_keywords(texts, top_n=3)
+def _top_keyword_label(texts: list[str], exclude_terms: list[str] | None = None) -> str:
+    kws = extract_stage_keywords(texts, top_n=3, exclude_terms=exclude_terms)
     return "・".join(kws) if kws else "一般トピック"
+
+
+def _compute_ctfidf_cluster_keywords(
+    df: pd.DataFrame,
+    top_n: int = 3,
+    exclude_terms: list[str] | None = None,
+) -> dict[int, list[str]]:
+    """c-TF-IDF により各クラスター固有の上位語を算出し、他クラスターとの重複を抑止する"""
+    ex_set = _normalize_exclude_terms(exclude_terms)
+    normal_cids = [c for c in sort_cluster_ids_special_last(df["cluster"].unique().tolist()) if c != -1]
+    if not normal_cids:
+        return {}
+
+    cluster_counters: dict[int, Counter] = {}
+    global_counts: Counter = Counter()
+    total_tokens_per_cluster: list[int] = []
+
+    for cid in normal_cids:
+        grp_texts = df[df["cluster"] == cid]["text"].astype(str).tolist()
+        toks: list[str] = []
+        for t in grp_texts:
+            toks.extend(_tokenize_japanese_words(t, exclude_set=ex_set))
+        cnt = Counter(toks)
+        cluster_counters[cid] = cnt
+        global_counts.update(cnt)
+        total_tokens_per_cluster.append(max(1, sum(cnt.values())))
+
+    avg_tokens = float(np.mean(total_tokens_per_cluster)) if total_tokens_per_cluster else 1.0
+
+    # 各クラスターの c-TF-IDF スコア計算
+    scored_by_cluster: dict[int, list[tuple[str, float]]] = {}
+    for cid in normal_cids:
+        cnt = cluster_counters[cid]
+        scores: list[tuple[str, float]] = []
+        for word, tf_c in cnt.items():
+            tf_all = max(1, global_counts[word])
+            idf = float(np.log1p(avg_tokens / tf_all))
+            # 複数クラスターに跨る語より、特定クラスターに集中する語を強く優遇
+            concentration = tf_c / tf_all
+            score = tf_c * idf * (0.5 + concentration)
+            scores.append((word, score))
+        scores.sort(key=lambda x: x[1], reverse=True)
+        scored_by_cluster[cid] = scores
+
+    # 他クラスターで既出の語を極力避けて top_n 語を選出
+    used_words: set[str] = set()
+    result: dict[int, list[str]] = {}
+    for cid in normal_cids:
+        chosen: list[str] = []
+        for w, _ in scored_by_cluster[cid]:
+            if w not in used_words:
+                chosen.append(w)
+                used_words.add(w)
+            if len(chosen) >= top_n:
+                break
+        if len(chosen) < top_n:
+            for w, _ in scored_by_cluster[cid]:
+                if w not in chosen:
+                    chosen.append(w)
+                if len(chosen) >= top_n:
+                    break
+        result[cid] = chosen
+
+    return result
 
 
 def sort_cluster_ids_special_last(cluster_ids: list[int]) -> list[int]:
@@ -174,33 +284,36 @@ def apply_keyword_island_labels(
     df: pd.DataFrame,
     global_keywords: list[str] | None = None,
     per_cluster_keywords: dict[int, list[str]] | None = None,
+    exclude_terms: list[str] | None = None,
 ) -> pd.DataFrame:
-    """表示ラベルを『クラスター1: KW1・KW2・KW3』形式（-1は『特殊クラスター（類似度閾値未満）』）に統一する"""
+    """表示ラベルを『クラスター1: 固有語1・固有語2・固有語3』形式（c-TF-IDF、-1は特殊クラスター）に統一する"""
     out = df.copy()
     if len(out) == 0 or "cluster" not in out.columns:
         return out
 
     g_kws = [k.strip() for k in (global_keywords or []) if k and k.strip()]
     pc_kws = per_cluster_keywords or {}
+    ctfidf_map = _compute_ctfidf_cluster_keywords(out, top_n=3, exclude_terms=exclude_terms)
 
     label_map: dict[int, str] = {}
-    for cid, grp in out.groupby("cluster"):
-        cid_int = int(cid)
-        c_kws = [k.strip() for k in pc_kws.get(cid_int, []) if k and k.strip()]
+    for cid in sort_cluster_ids_special_last(out["cluster"].unique().tolist()):
+        grp = out[out["cluster"] == cid]
+        c_kws = [k.strip() for k in pc_kws.get(cid, []) if k and k.strip()]
         active_kws = c_kws if c_kws else g_kws
 
-        if cid_int == -1:
+        if cid == -1:
             if active_kws:
-                label_map[cid_int] = f"特殊クラスター（類似度閾値未満）: {'・'.join(active_kws[:3])}"
+                label_map[cid] = f"特殊クラスター（類似度閾値未満）: {'・'.join(active_kws[:3])}"
             else:
-                label_map[cid_int] = "特殊クラスター（類似度閾値未満）"
+                label_map[cid] = "特殊クラスター（類似度閾値未満）"
         else:
-            disp_num = cid_int + 1
+            disp_num = cid + 1
             if active_kws:
-                label_map[cid_int] = f"クラスター{disp_num}: {'・'.join(active_kws[:3])}"
+                label_map[cid] = f"クラスター{disp_num}: {'・'.join(active_kws[:3])}"
             else:
-                kw = _top_keyword_label(grp["text"].tolist())
-                label_map[cid_int] = f"クラスター{disp_num}: {kw}"
+                distinct_kws = ctfidf_map.get(cid, [])
+                kw = "・".join(distinct_kws) if distinct_kws else _top_keyword_label(grp["text"].tolist(), exclude_terms=exclude_terms)
+                label_map[cid] = f"クラスター{disp_num}: {kw}"
 
     out["cluster_label"] = out["cluster"].map(label_map)
     return out
@@ -373,6 +486,7 @@ def recluster_with_constraints(
     df: pd.DataFrame,
     n_clusters: int = 5,
     min_similarity: float = 0.05,
+    exclude_terms: list[str] | None = None,
 ) -> pd.DataFrame:
     out = df.copy().reset_index(drop=True)
     n = len(out)
@@ -387,9 +501,33 @@ def recluster_with_constraints(
         out["cluster_label"] = "クラスター1: 少量トピック"
         return out
 
-    texts = out["text"].astype(str).tolist()
-    vectorizer = TfidfVectorizer(analyzer="char", ngram_range=(2, 3), max_features=600)
-    tfidf = vectorizer.fit_transform(texts)
+    ex_set = _normalize_exclude_terms(exclude_terms)
+    cleaned_texts = [_clean_text_for_nlp(t) for t in out["text"].astype(str).tolist()]
+
+    # 単語ベース TF-IDF（共通語 max_df 除外＋検索語除外）を優先し、語彙不足時のみ char n-gram へ安全フォールバック
+    tfidf = None
+    try:
+        word_docs = [" ".join(_tokenize_japanese_words(t, exclude_set=ex_set)) for t in cleaned_texts]
+        non_empty_ratio = sum(1 for d in word_docs if d.strip()) / max(1, n)
+        if non_empty_ratio >= 0.4:
+            max_df_val = 0.55 if n >= 20 else 0.90
+            min_df_val = 2 if n >= 30 else 1
+            vec = TfidfVectorizer(
+                token_pattern=r"(?u)\b\S+\b",
+                max_df=max_df_val,
+                min_df=min_df_val,
+                sublinear_tf=True,
+                max_features=1200,
+            )
+            cand = vec.fit_transform(word_docs)
+            if cand.shape[1] >= max(3, int(n_clusters)):
+                tfidf = cand
+    except ValueError:
+        tfidf = None
+
+    if tfidf is None:
+        fallback_vec = TfidfVectorizer(analyzer="char", ngram_range=(2, 3), max_features=600)
+        tfidf = fallback_vec.fit_transform(cleaned_texts)
 
     n_comp = min(2, tfidf.shape[1] - 1, n - 1)
     if n_comp >= 2:
@@ -417,7 +555,7 @@ def recluster_with_constraints(
 
     out["context_similarity"] = sims
     out["cluster"] = final_labels
-    return apply_keyword_island_labels(out)
+    return apply_keyword_island_labels(out, exclude_terms=exclude_terms)
 
 
 def select_top_comments_balanced(
@@ -464,7 +602,7 @@ def parse_top_replies(raw_replies: Any, max_n: int = 3) -> list[dict[str, Any]]:
 
 
 def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
-    """文字数・感嘆符・タイムスタンプ・返信数・文脈極性に基づき投稿スタイルを客観分類（絵文字なし）"""
+    """文字数・感嘆符・タイムスタンプ・返信数・文脈極性に基づき投稿スタイルを客観分類"""
     out = df.copy()
     if len(out) == 0:
         out["posting_style"] = []
