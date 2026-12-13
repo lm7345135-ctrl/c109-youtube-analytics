@@ -66,7 +66,7 @@ def fetch_youtube_comments_with_replies(
         )
         r_vid.raise_for_status()
         for it in r_vid.json().get("items", []):
-            video_ids.append((it["id"]["videoId"], it["snippet"]["title"]))
+            video_ids.append((it["id"]["videoId"], it["snippet"]["title"], it["snippet"].get("channelTitle", "")))
     else:
         r_vid = requests.get(
             "https://www.googleapis.com/youtube/v3/search",
@@ -82,10 +82,10 @@ def fetch_youtube_comments_with_replies(
         )
         r_vid.raise_for_status()
         for it in r_vid.json().get("items", []):
-            video_ids.append((it["id"]["videoId"], it["snippet"]["title"]))
+            video_ids.append((it["id"]["videoId"], it["snippet"]["title"], it["snippet"].get("channelTitle", "")))
 
     rows = []
-    for vid, vtitle in video_ids:
+    for vid, vtitle, vchannel in video_ids:
         r_cm = requests.get(
             "https://www.googleapis.com/youtube/v3/commentThreads",
             params={
@@ -119,6 +119,10 @@ def fetch_youtube_comments_with_replies(
                     "comment_id": top["id"],
                     "platform": "youtube",
                     "source_title": vtitle,
+                        "channel_title": vchannel,
+                        "video_id": vid,
+                        "video_url": f"https://www.youtube.com/watch?v={vid}",
+                        "published_at": sn.get("publishedAt", ""),
                     "text": sn.get("textDisplay", ""),
                     "like_count": int(sn.get("likeCount", 0) or 0),
                     "reply_count": int(item["snippet"].get("totalReplyCount", len(parsed_replies)) or 0),

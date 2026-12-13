@@ -78,8 +78,50 @@ def _strip_parens(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _has_youtube_source(df: pd.DataFrame) -> bool:
+    """YouTubeデータであり、かつ元動画情報（タイトルまたはURL）が存在するときのみ True"""
+    if len(df) == 0:
+        return False
+    if "platform" in df.columns:
+        plats = set(df["platform"].dropna().astype(str).str.lower().tolist())
+        if "youtube" not in plats:
+            return False
+    else:
+        if "video_url" not in df.columns:
+            return False
+        urls = df["video_url"].dropna().astype(str).str.lower()
+        if not urls.str.contains("youtube.com|youtu.be", regex=True).any():
+            return False
+
+    has_title = "source_title" in df.columns and df["source_title"].dropna().astype(str).str.strip().ne("").any()
+    has_url = "video_url" in df.columns and df["video_url"].dropna().astype(str).str.strip().ne("").any()
+    return bool(has_title or has_url)
+
+
+def _attach_video_meta(target_df: pd.DataFrame, source_df: pd.DataFrame) -> pd.DataFrame:
+    """最適化結果などで元動画列が落ちた場合に comment_id 経由で安全に補完する"""
+    out = target_df.copy()
+    meta_cols = [c for c in ("platform", "source_title", "channel_title", "video_url") if c in source_df.columns]
+    missing = [c for c in meta_cols if c not in out.columns]
+    if missing and "comment_id" in out.columns and "comment_id" in source_df.columns:
+        ref = source_df[["comment_id"] + missing].drop_duplicates(subset=["comment_id"])
+        out = out.merge(ref, on="comment_id", how="left")
+    return out
+
+
+def _format_video_citation_md(row: pd.Series) -> str:
+    """1行分の元動画引用（タイトル・チャンネル名・URLリンク）を Markdown 文字列で返す"""
+    title = str(row.get("source_title", "") or "").strip()
+    channel = str(row.get("channel_title", "") or "").strip()
+    url = str(row.get("video_url", "") or "").strip()
+    if not title and not url:
+        return ""
+    label = title if title else url
+    linked = f"[{label}]({url})" if url.startswith("http") else label
+    return f"{linked}（{channel}）" if channel else linked
+
+
 def _get_ai_only_model_choices() -> list[str]:
-    """MODEL_CHOICES から自動フォールバック・ローカルルールベースを除いた純粋なAIモデル候補を返す"""
     ai_only = [
         c for c in MODEL_CHOICES
         if not any(kw in str(c) for kw in ("自動", "フォールバック", "ローカル", "決定論", "RAG"))
@@ -95,7 +137,6 @@ def _get_rule_based_model_key() -> str:
 
 
 def _did_model_match_strict(requested_choice: str, actual_mode: str) -> bool:
-    """自動フォールバックOFF時に、指定したAIモデルが実際に実行されたか検証する"""
     req = str(requested_choice).lower()
     act = str(actual_mode).lower()
     if any(k in act for k in ("local", "deterministic", "rule", "fallback")):
@@ -130,7 +171,6 @@ def _strip_emojis(text: str) -> str:
 
 
 def _sort_df_cluster_order(df: pd.DataFrame) -> pd.DataFrame:
-    """クラスター 1, 2, 3, 4... の昇順、特殊クラスター(-1)を最下部、同一クラスター内はいいね数降順に並べる"""
     if len(df) == 0 or "cluster" not in df.columns:
         return df.copy()
     out = df.copy()
@@ -255,9 +295,18 @@ def _normalize_cluster_df(df: pd.DataFrame) -> pd.DataFrame:
 def build_sample_dataset_with_replies() -> pd.DataFrame:
     rng = np.random.default_rng(7)
     base_day = datetime.date(2026, 11, 25)
+    sample_videos = [
+        ("公式PV：三冠ストーリー特別映像", "ぱかチューブっ！", "https://www.youtube.com/watch?v=DEMO_VID_01"),
+        ("新育成シナリオ＆ガチャ最新情報まとめ", "ぱかチューブっ！", "https://www.youtube.com/watch?v=DEMO_VID_02"),
+        ("7thイベント ライブダイジェスト映像", "ぱかチューブっ！", "https://www.youtube.com/watch?v=DEMO_VID_03"),
+    ]
     records = [
         {
             "comment_id": "DEMO_001",
+            "platform": "youtube",
+            "source_title": sample_videos[0][0],
+            "channel_title": sample_videos[0][1],
+            "video_url": sample_videos[0][2],
             "published_at": f"{base_day + datetime.timedelta(days=0)}T12:15:00+09:00",
             "text": "デアリングタクトの三冠演出、終盤のBGM切り替わりで完全に鳥肌が立った！",
             "like_count": 1240,
@@ -273,6 +322,10 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
         },
         {
             "comment_id": "DEMO_002",
+            "platform": "youtube",
+            "source_title": sample_videos[1][0],
+            "channel_title": sample_videos[1][1],
+            "video_url": sample_videos[1][2],
             "published_at": f"{base_day + datetime.timedelta(days=2)}T19:40:00+09:00",
             "text": "ストーリーと演出は過去最高に感動したけど、ガチャの課金圧がきつくて天井前提なのは正直つらい",
             "like_count": 860,
@@ -288,6 +341,10 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
         },
         {
             "comment_id": "DEMO_003",
+            "platform": "youtube",
+            "source_title": sample_videos[0][0],
+            "channel_title": sample_videos[0][1],
+            "video_url": sample_videos[0][2],
             "published_at": f"{base_day + datetime.timedelta(days=4)}T21:10:00+09:00",
             "text": "ヴィルシーナの勝負服デザイン、和洋折衷の色使いが雅で美しすぎる。細部の小物までこだわりを感じる",
             "like_count": 720,
@@ -303,6 +360,10 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
         },
         {
             "comment_id": "DEMO_004",
+            "platform": "youtube",
+            "source_title": sample_videos[2][0],
+            "channel_title": sample_videos[2][1],
+            "video_url": sample_videos[2][2],
             "published_at": f"{base_day + datetime.timedelta(days=6)}T18:05:00+09:00",
             "text": "7thイベントのライブ照明とカメラワーク、会場の一体感が映像越しでも伝わってきて最高だった！",
             "like_count": 640,
@@ -317,6 +378,10 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
         },
         {
             "comment_id": "DEMO_005",
+            "platform": "youtube",
+            "source_title": sample_videos[2][0],
+            "channel_title": sample_videos[2][1],
+            "video_url": sample_videos[2][2],
             "published_at": f"{base_day + datetime.timedelta(days=8)}T23:20:00+09:00",
             "text": "The choreography and lighting sync honestly gave me chills, next level stage production!",
             "like_count": 510,
@@ -344,9 +409,14 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
     ]
     for idx, txt in enumerate(extra_texts, start=6):
         day_offset = int((idx - 5) % 10)
+        vid_meta = sample_videos[idx % len(sample_videos)]
         records.append(
             {
                 "comment_id": f"DEMO_{idx:03d}",
+                "platform": "youtube",
+                "source_title": vid_meta[0],
+                "channel_title": vid_meta[1],
+                "video_url": vid_meta[2],
                 "published_at": f"{base_day + datetime.timedelta(days=day_offset)}T20:00:00+09:00",
                 "text": txt,
                 "like_count": int(rng.integers(20, 420)),
@@ -623,7 +693,7 @@ def render_fast_path_sidebar() -> None:
 
     if st.sidebar.button("返信・期間フィルタ付きサンプルで体験", width="stretch", key="btn_load_reply_sample"):
         st.session_state["active_override_df"] = build_sample_dataset_with_replies()
-        st.session_state["active_override_note"] = "体験用サンプル（返信上位3件・投稿日時付き・15件）"
+        st.session_state["active_override_note"] = "体験用サンプル（YouTube引用・返信上位3件・投稿日時付き・15件）"
         st.rerun()
 
     if "active_override_df" in st.session_state:
@@ -805,7 +875,7 @@ def render_sidebar_developer_settings() -> None:
 
 
 def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Series | None = None) -> None:
-    """パネル2：代表コメント表（クラスター1,2,3順）を先に表示し、その下にスライダー調整・記憶学習を配置"""
+    """パネル2：代表コメント表（YouTube時は元動画情報付き）を先に表示し、その下にスライダー調整・記憶学習を配置"""
     st.info("そのクラスターの特徴を代表するようなコメントを選定するために必要なスライダー条件値と、コメント推薦機能の学習を決めるタブです。")
 
     tab_sel, tab_rec = st.tabs(
@@ -841,7 +911,7 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
         active_res = pulp_res if use_pulp else ga_res
         active_name = "条件を最も満たす（PuLP）" if use_pulp else "多様性に重きを置く（GA）"
 
-        selected_sorted = _sort_df_cluster_order(active_res["selected"])
+        selected_sorted = _sort_df_cluster_order(_attach_video_meta(active_res["selected"], work_df))
         st.session_state["latest_pulp_selected"] = selected_sorted
 
         st.success(
@@ -849,39 +919,64 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
             f"文字コスト **{active_res['total_tokens']} / {cur_max_tokens}** ｜ カバークラスター数 **{active_res['clusters_covered']}**"
         )
 
-        cols = [c for c in ["cluster_label", "text", "like_count", "token_cost", "pos_neg_ratio"] if c in selected_sorted.columns]
+        show_yt_meta = _has_youtube_source(selected_sorted)
+        cols = ["cluster_label", "text", "like_count", "token_cost", "pos_neg_ratio"]
+        if show_yt_meta:
+            for mcol in ("source_title", "channel_title", "video_url"):
+                if mcol in selected_sorted.columns:
+                    cols.append(mcol)
+        cols = [c for c in cols if c in selected_sorted.columns]
+
         sel_rename = {
             "cluster_label": "クラスターラベル",
             "text": "代表コメント本文",
             "like_count": "いいね数",
             "token_cost": "文字コスト",
             "pos_neg_ratio": "ポジネガ比率 (各0〜1)",
+            "source_title": "元動画タイトル",
+            "channel_title": "チャンネル名",
+            "video_url": "動画URL",
+        }
+        sel_col_cfg = {
+            "クラスターラベル": st.column_config.TextColumn(
+                width="medium",
+                help="似ているコメント同士をまとめた話題グループ名です（例：『クラスター1: ライブ・演出』）。",
+            ),
+            "代表コメント本文": st.column_config.TextColumn(
+                width="large",
+                help="会議資料やAI要約にそのまま引用できる代表コメントの本文です（例：『終盤のBGM切り替わりで鳥肌が立った！』）。",
+            ),
+            "いいね数": st.column_config.NumberColumn(
+                width="small",
+                help="そのコメントに押された高評価の数です（例：『1,240』）。",
+            ),
+            "文字コスト": st.column_config.NumberColumn(
+                width="small",
+                help="このコメントを引用したときに消費する文字数目安です（例：『38』＝約38文字分）。",
+            ),
+            "ポジネガ比率 (各0〜1)": st.column_config.TextColumn(
+                width="small",
+                help="好意度（ポジ）と批判度（ネガ）をそれぞれ独立して 0.00〜1.00 で表した値です（例：『ポジ 0.72 : ネガ 0.00』）。",
+            ),
+            "元動画タイトル": st.column_config.TextColumn(
+                width="medium",
+                help="このコメントを抜粋した元の YouTube 動画タイトルです。",
+            ),
+            "チャンネル名": st.column_config.TextColumn(
+                width="small",
+                help="元動画を投稿している YouTube チャンネル名です。",
+            ),
+            "動画URL": st.column_config.LinkColumn(
+                "動画URL",
+                display_text="動画を開く",
+                width="small",
+                help="クリックすると引用元の YouTube 動画ページを開きます。",
+            ),
         }
         st.dataframe(
             selected_sorted[cols].rename(columns=sel_rename),
             width="stretch", hide_index=True,
-            column_config={
-                "クラスターラベル": st.column_config.TextColumn(
-                    width="medium",
-                    help="似ているコメント同士をまとめた話題グループ名です（例：『クラスター1: ライブ・演出』）。",
-                ),
-                "代表コメント本文": st.column_config.TextColumn(
-                    width="large",
-                    help="会議資料やAI要約にそのまま引用できる代表コメントの本文です（例：『終盤のBGM切り替わりで鳥肌が立った！』）。",
-                ),
-                "いいね数": st.column_config.NumberColumn(
-                    width="small",
-                    help="そのコメントに押された高評価の数です（例：『1,240』）。",
-                ),
-                "文字コスト": st.column_config.NumberColumn(
-                    width="small",
-                    help="このコメントを引用したときに消費する文字数目安です（例：『38』＝約38文字分）。",
-                ),
-                "ポジネガ比率 (各0〜1)": st.column_config.TextColumn(
-                    width="small",
-                    help="好意度（ポジ）と批判度（ネガ）をそれぞれ独立して 0.00〜1.00 で表した値です（例：『ポジ 0.72 : ネガ 0.00』）。",
-                ),
-            },
+            column_config=sel_col_cfg,
         )
 
         st.divider()
@@ -1053,12 +1148,13 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
 
 
 def render_style_and_flow_section(df: pd.DataFrame) -> None:
-    """パネル3：投稿スタイル・感情比較 ＆ 排他3区分による会話の流れ（頻出語3つ見出し＋いいね上位2件）"""
+    """パネル3：投稿スタイル・感情比較 ＆ 排他3区分による会話の流れ（YouTube時は元動画引用付き）"""
     styled_df = classify_posting_styles(df)
     if len(styled_df) == 0:
         st.caption("対象コメントがありません。")
         return
 
+    show_yt_meta = _has_youtube_source(styled_df)
     t_style, t_flow = st.tabs(["1. 投稿スタイル・感情比較", "2. 会話の流れ（全体傾向 ＆ 上位2件）"])
 
     with t_style:
@@ -1134,6 +1230,10 @@ def render_style_and_flow_section(df: pd.DataFrame) -> None:
                     txt = str(ex["text"])
                     shown = txt if len(txt) <= clip_len else txt[:clip_len] + "…"
                     st.caption(f"**{idx_ex}位** (いいね{int(ex['like_count'])}) {shown}")
+                    if show_yt_meta:
+                        cite_md = _format_video_citation_md(ex)
+                        if cite_md:
+                            st.caption(f"引用元: {cite_md}")
 
         with arr1:
             st.markdown("<div style='text-align:center; font-size:20px; padding-top:65px;'>-></div>", unsafe_allow_html=True)
@@ -1287,6 +1387,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         return working_df
 
     working_df = apply_keyword_island_labels(working_df, global_keywords=active_global_kws, per_cluster_keywords=per_cluster_kws)
+    show_yt_meta = _has_youtube_source(working_df)
 
     fb, apply_learning, active_cids = _get_learning_controls()
     comment_boost = compute_learning_comment_boost(working_df, island_feedback=fb, apply_learning=apply_learning, active_feedback_clusters=active_cids)
@@ -1310,6 +1411,10 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     ranked_view["ai_summary"] = [summary_map.get(str(lbl), "-") for lbl in ranked_view["cluster_label"].astype(str)]
 
     base_cols = ["cluster_label", "text", "ai_summary", "like_count", "reply_count", "pos_neg_ratio"]
+    if show_yt_meta:
+        for mcol in ("source_title", "channel_title", "video_url"):
+            if mcol in ranked_view.columns:
+                base_cols.append(mcol)
     if has_active_boost:
         base_cols.append("learning_boost")
     display_cols = [c for c in base_cols if c in ranked_view.columns]
@@ -1320,6 +1425,9 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         "like_count": "いいね数",
         "reply_count": "返信数",
         "pos_neg_ratio": "ポジネガ比率 (各0〜1)",
+        "source_title": "元動画タイトル",
+        "channel_title": "チャンネル名",
+        "video_url": "動画URL",
         "learning_boost": "好み一致ボーナス",
     }
     table_event = st.dataframe(
@@ -1350,6 +1458,20 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                 width="small",
                 help="ポジ（好意）とネガ（批判）をそれぞれ独立して下限 0.00〜上限 1.00 で数値化したバランスです（例：『ポジ 0.72 : ネガ 0.55』）。",
             ),
+            "元動画タイトル": st.column_config.TextColumn(
+                width="medium",
+                help="このコメントを抜粋した元の YouTube 動画タイトルです。",
+            ),
+            "チャンネル名": st.column_config.TextColumn(
+                width="small",
+                help="元動画を投稿している YouTube チャンネル名です。",
+            ),
+            "動画URL": st.column_config.LinkColumn(
+                "動画URL",
+                display_text="動画を開く",
+                width="small",
+                help="クリックすると引用元の YouTube 動画ページを開きます。",
+            ),
             "好み一致ボーナス": st.column_config.NumberColumn(
                 width="small",
                 help="パネル2であなたが注目マークを付けたクラスターと言葉遣いが似ているほど加算される優先スコアです（例：『+0.48』）。",
@@ -1366,6 +1488,10 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
             with st.container(border=True):
                 st.markdown(f"**選択中のコメント（いいね {int(sel_row['like_count'])} / `{sel_row['cluster_label']}`）**")
                 st.write(str(sel_row["text"]))
+                if show_yt_meta:
+                    cite_md = _format_video_citation_md(sel_row)
+                    if cite_md:
+                        st.markdown(f"**引用元動画:** {cite_md}")
                 if replies:
                     st.markdown(f"**返信上位 {len(replies)} 件:**")
                     for idx_r, rep in enumerate(replies, start=1):
@@ -1391,13 +1517,26 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     plot_df["ポジネガ比率"] = plot_df["pos_neg_ratio"]
     plot_df["本文"] = plot_df["text"].apply(_wrap_hover_text)
 
+    extra_hover: dict[str, bool] = {}
+    if show_yt_meta:
+        if "source_title" in plot_df.columns:
+            plot_df["元動画"] = plot_df["source_title"].fillna("").astype(str).apply(lambda s: _wrap_hover_text(s, width=28, max_len=70))
+            extra_hover["元動画"] = True
+        if "channel_title" in plot_df.columns:
+            plot_df["チャンネル名"] = plot_df["channel_title"].fillna("").astype(str)
+            extra_hover["チャンネル名"] = True
+        if "video_url" in plot_df.columns:
+            plot_df["動画URL"] = plot_df["video_url"].fillna("").astype(str)
+            extra_hover["動画URL"] = True
+
     if map_mode.startswith("話題"):
         x_label, y_label = describe_umap_axes(plot_df)
+        hover_cfg = {"umap_x": False, "umap_y": False, "island_legend": True, "いいね数": True, "返信数": True, "文脈分類": True, "ポジネガ比率": True, "本文": True, **extra_hover}
         fig = px.scatter(
             plot_df, x="umap_x", y="umap_y", color="island_legend", color_discrete_map=color_map,
             category_orders={"island_legend": legend_order},
             size=np.clip(plot_df["like_count"] + 5, 5, 250),
-            hover_data={"umap_x": False, "umap_y": False, "island_legend": True, "いいね数": True, "返信数": True, "文脈分類": True, "ポジネガ比率": True, "本文": True},
+            hover_data=hover_cfg,
             title="コメントのクラスター分布（話題の近さマップ × いいね数バブル）", height=500,
         )
         fig.update_layout(
@@ -1407,11 +1546,12 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
             margin=dict(l=95, r=20, t=55, b=65),
         )
     else:
+        hover_cfg = {"reply_count": False, "like_count": False, "island_legend": True, "いいね数": True, "返信数": True, "文脈分類": True, "ポジネガ比率": True, "本文": True, **extra_hover}
         fig = px.scatter(
             plot_df, x="reply_count", y="like_count", color="island_legend", color_discrete_map=color_map,
             category_orders={"island_legend": legend_order},
             size=np.clip(plot_df["like_count"] + 5, 5, 250),
-            hover_data={"reply_count": False, "like_count": False, "island_legend": True, "いいね数": True, "返信数": True, "文脈分類": True, "ポジネガ比率": True, "本文": True},
+            hover_data=hover_cfg,
             title="反応マップ（縦軸：いいね数 × 横軸：返信数）", height=480,
         )
         fig.update_layout(xaxis_title="返信数", yaxis_title="いいね数", legend_title_text="クラスター（件数）")
