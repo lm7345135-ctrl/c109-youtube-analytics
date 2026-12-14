@@ -147,7 +147,7 @@ def _fetch_video_recent_comments_cached(
         return pd.DataFrame()
     try:
         resp = requests.get(
-            "[https://www.googleapis.com/youtube/v3/commentThreads](https://www.googleapis.com/youtube/v3/commentThreads)",
+            "https://www.googleapis.com/youtube/v3/commentThreads",
             params={
                 "part": "snippet",
                 "videoId": video_id,
@@ -176,7 +176,7 @@ def _fetch_video_recent_comments_cached(
                     "platform": "youtube",
                     "source_title": source_title,
                     "channel_title": channel_title,
-                    "video_url": video_url or f"[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=){video_id}",
+                    "video_url": video_url or f"https://www.youtube.com/watch?v={video_id}",
                 }
             )
         return pd.DataFrame(rows)
@@ -335,18 +335,17 @@ def _find_prev_next_comments(
 def _solve_per_cluster_portfolio(
     work_df: pd.DataFrame,
     per_cluster_n: int,
-    max_tokens: int,
-    div_bonus: float,
+    max_chars_per_comment: int,
+    div_level: int,
     use_pulp: bool,
     learning_boost: pd.Series | None = None,
 ) -> dict:
-    """各クラスターから per_cluster_n 件ずつを PuLP または GA で選出する"""
+    """各クラスターから 1件あたり max_chars_per_comment 文字以内で per_cluster_n 件ずつ選出する"""
     if len(work_df) == 0:
         return {"selected": work_df.copy(), "total_tokens": 0, "clusters_covered": 0, "objective": 0.0, "elapsed_ms": 0.0}
 
     ordered_cids = sort_cluster_ids_special_last(work_df["cluster"].unique().tolist())
-    n_cls = max(1, len(ordered_cids))
-    per_budget = max(80, int(max_tokens // n_cls))
+    div_bonus = float(div_level) * 2.0
 
     chosen_parts = []
     total_obj = 0.0
@@ -358,16 +357,29 @@ def _solve_per_cluster_portfolio(
         mask = work_df["cluster"] == cid
         sub = work_df[mask].copy()
         sub_boost = learning_boost[mask] if (learning_boost is not None and len(learning_boost) == len(work_df)) else None
-        k_req = min(int(per_cluster_n), len(sub))
+
+        # 各代表コメント1件あたりの文字数上限を適用（全件超過時は短いコメントへ安全フォールバック）
+        len_mask = sub["text"].astype(str).str.len() <= int(max_chars_per_comment)
+        if len_mask.any():
+            cand = sub[len_mask].copy()
+            cand_boost = sub_boost[len_mask] if sub_boost is not None else None
+        else:
+            short_idx = sub["text"].astype(str).str.len().nsmallest(max(1, int(per_cluster_n))).index
+            cand = sub.loc[short_idx].copy()
+            cand_boost = sub_boost.loc[short_idx] if sub_boost is not None else None
+
+        k_req = min(int(per_cluster_n), len(cand))
+        per_budget = max(int(max_chars_per_comment) * k_req + 50, 120)
+
         if use_pulp:
             res = solve_portfolio_pulp(
-                sub, max_items=k_req, max_tokens=per_budget,
-                diversity_bonus=div_bonus, min_one_per_cluster=True, learning_boost=sub_boost,
+                cand, max_items=k_req, max_tokens=per_budget,
+                diversity_bonus=div_bonus, min_one_per_cluster=True, learning_boost=cand_boost,
             )
         else:
             res = solve_portfolio_ga(
-                sub, max_items=k_req, max_tokens=per_budget,
-                diversity_bonus=div_bonus, learning_boost=sub_boost,
+                cand, max_items=k_req, max_tokens=per_budget,
+                diversity_bonus=div_bonus, learning_boost=cand_boost,
             )
         sel = res["selected"]
         if len(sel) > 0:
@@ -461,8 +473,8 @@ def _inject_tooltip_css() -> None:
 def load_user_portfolio_pref(default_items: int = 2, path: Path = USER_PREFS_PATH) -> dict:
     defaults = {
         "max_items": max(1, min(5, int(default_items))),
-        "max_tokens": 600,
-        "div_bonus": 4.0,
+        "max_tokens": 120,
+        "div_bonus": 3,
         "min_one": True,
         "solver": "PuLP",
         "saved_count": 0,
@@ -562,9 +574,9 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
     rng = np.random.default_rng(7)
     base_day = datetime.date(2026, 11, 25)
     sample_videos = [
-        ("公式PV：三冠ストーリー特別映像", "ぱかチューブっ！", "[https://www.youtube.com/watch?v=DEMO_VID_01](https://www.youtube.com/watch?v=DEMO_VID_01)"),
-        ("新育成シナリオ＆ガチャ最新情報まとめ", "ぱかチューブっ！", "[https://www.youtube.com/watch?v=DEMO_VID_02](https://www.youtube.com/watch?v=DEMO_VID_02)"),
-        ("7thイベント ライブダイジェスト映像", "ぱかチューブっ！", "[https://www.youtube.com/watch?v=DEMO_VID_03](https://www.youtube.com/watch?v=DEMO_VID_03)"),
+        ("公式PV：三冠ストーリー特別映像", "ぱかチューブっ！", "https://www.youtube.com/watch?v=DEMO_VID_01"),
+        ("新育成シナリオ＆ガチャ最新情報まとめ", "ぱかチューブっ！", "https://www.youtube.com/watch?v=DEMO_VID_02"),
+        ("7thイベント ライブダイジェスト映像", "ぱかチューブっ！", "https://www.youtube.com/watch?v=DEMO_VID_03"),
     ]
     records = [
         {
@@ -902,13 +914,13 @@ def render_fast_path_sidebar() -> None:
 
     service_url = st.session_state.get(
         "cloud_run_url",
-        os.getenv("CLOUD_RUN_URL", "[https://youtube-fast-path-service-643940969500.us-central1.run.app](https://youtube-fast-path-service-643940969500.us-central1.run.app)"),
+        os.getenv("CLOUD_RUN_URL", "https://youtube-fast-path-service-643940969500.us-central1.run.app"),
     )
     id_token = st.session_state.get("cloud_run_token", "")
     yt_api_key = _get_youtube_api_key_silent()
 
     if selected_mode.startswith("YouTube"):
-        placeholder = "[https://www.youtube.com/](https://www.youtube.com/)@..." if "チャンネル" in selected_mode else "例: ウマ娘 ライブ 演出"
+        placeholder = "https://www.youtube.com/@..." if "チャンネル" in selected_mode else "例: ウマ娘 ライブ 演出"
         target_input = st.sidebar.text_input("対象URL または 検索キーワード", placeholder=placeholder, key="yt_target_input")
         has_target = bool(target_input.strip())
         has_yt_key = bool(yt_api_key.strip())
@@ -1127,7 +1139,7 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
 
 
 def render_sidebar_developer_settings() -> None:
-    default_url = os.getenv("CLOUD_RUN_URL", "[https://youtube-fast-path-service-643940969500.us-central1.run.app](https://youtube-fast-path-service-643940969500.us-central1.run.app)")
+    default_url = os.getenv("CLOUD_RUN_URL", "https://youtube-fast-path-service-643940969500.us-central1.run.app")
     default_yt_key = os.getenv("YOUTUBE_API_KEY", "")
     if not default_yt_key:
         try:
@@ -1187,8 +1199,8 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
             st.session_state["portfolio_pref"] = load_user_portfolio_pref(default_items=2)
         pref = st.session_state["portfolio_pref"]
 
-        pulp_label = "PuLP (数理最適化：条件内で厳密に最大価値を探索)"
-        ga_label = "GA (遺伝的アルゴリズム：多様な組み合わせを高速探索)"
+        pulp_label = "PuLP＝設定基準に基づく最適な代表コメントを選出"
+        ga_label = "GA＝クラスター間で多様性を重視する探索"
         default_solver_label = pulp_label if pref.get("solver", "PuLP") == "PuLP" else ga_label
 
         cur_solver = st.session_state.get("opt_solver_choice", default_solver_label)
@@ -1196,27 +1208,27 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
             cur_solver = default_solver_label
         use_pulp = (cur_solver == pulp_label)
         cur_per_cluster = min(5, max(1, int(st.session_state.get("opt_per_cluster_n", min(5, max(1, int(pref.get("max_items", 2))))))))
-        cur_max_tokens = min(1500, max(150, int(st.session_state.get("opt_max_tokens", max(600, int(pref.get("max_tokens", 600)))))))
-        cur_div_bonus = min(10.0, max(0.0, float(st.session_state.get("opt_div_bonus", pref["div_bonus"]))))
+        raw_char_default = int(pref.get("max_tokens", 120))
+        if raw_char_default > 200:
+            raw_char_default = 120
+        cur_max_chars = min(200, max(40, int(st.session_state.get("opt_max_chars", raw_char_default))))
+        raw_div_default = int(round(float(pref.get("div_bonus", 3))))
+        if raw_div_default > 5:
+            raw_div_default = max(1, min(5, int(round(raw_div_default / 2.0))))
+        cur_div_level = min(5, max(1, int(st.session_state.get("opt_div_level", raw_div_default))))
 
         pulp_res = _solve_per_cluster_portfolio(
-            work_df, per_cluster_n=cur_per_cluster, max_tokens=cur_max_tokens,
-            div_bonus=cur_div_bonus, use_pulp=True, learning_boost=work_boost,
+            work_df, per_cluster_n=cur_per_cluster, max_chars_per_comment=cur_max_chars,
+            div_level=cur_div_level, use_pulp=True, learning_boost=work_boost,
         )
         ga_res = _solve_per_cluster_portfolio(
-            work_df, per_cluster_n=cur_per_cluster, max_tokens=cur_max_tokens,
-            div_bonus=cur_div_bonus, use_pulp=False, learning_boost=work_boost,
+            work_df, per_cluster_n=cur_per_cluster, max_chars_per_comment=cur_max_chars,
+            div_level=cur_div_level, use_pulp=False, learning_boost=work_boost,
         )
         active_res = pulp_res if use_pulp else ga_res
-        active_name = "PuLP (数理最適化)" if use_pulp else "GA (遺伝的アルゴリズム)"
 
         selected_sorted = _sort_df_cluster_order(_attach_video_meta(active_res["selected"], work_df))
         st.session_state["latest_pulp_selected"] = selected_sorted
-
-        st.success(
-            f"**現在の表示:** `{active_name}` ｜ 各クラスター最大 **{cur_per_cluster} 件**（計 **{len(selected_sorted)} 件**） ｜ "
-            f"文字コスト **{active_res['total_tokens']} / {cur_max_tokens}** ｜ カバークラスター数 **{active_res['clusters_covered']}**"
-        )
 
         show_yt_meta = _has_youtube_source(selected_sorted)
         cols = ["cluster_label", "text", "like_count", "token_cost", "pos_neg_ratio"]
@@ -1251,7 +1263,7 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
             ),
             "文字コスト": st.column_config.NumberColumn(
                 width="small",
-                help="このコメントを引用したときに消費する文字数目安です。",
+                help="このコメントの文字数目安です。",
             ),
             "ポジネガ比率 (各0〜1)": st.column_config.TextColumn(
                 width="small",
@@ -1297,24 +1309,24 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
             )
             st.caption("上記表に載せる件数です。（各クラスターから指定件数ずつ抽出）")
         with c2:
-            max_tokens = st.slider(
-                "コメント文字数上限", 150, 1500, cur_max_tokens,
-                step=50, key="opt_max_tokens", on_change=_set_main_panel, args=("pulp",),
+            max_chars = st.slider(
+                "コメント文字数上限", 40, 200, cur_max_chars,
+                step=20, key="opt_max_chars", on_change=_set_main_panel, args=("pulp",),
             )
-            st.caption("合計文字数の上限枠です。")
+            st.caption("各代表コメント1件あたりの文字数上限です。")
         with c3:
-            div_bonus = st.slider(
-                "話題の多様性重視度", 0.0, 10.0, cur_div_bonus,
-                step=0.5, key="opt_div_bonus", on_change=_set_main_panel, args=("pulp",),
+            div_level = st.slider(
+                "話題の多様性重視度", 1, 5, cur_div_level,
+                step=1, key="opt_div_level", on_change=_set_main_panel, args=("pulp",),
             )
-            st.caption("高いほど複数クラスターへ分散して選出します。")
+            st.caption("高いほど複数クラスターへ分散して選出します（5段階）。")
 
         mem_l, mem_r = st.columns([3, 1.5])
         with mem_l:
             if pref["saved_count"] > 0:
                 st.caption(
                     f"デフォルト適用中の好み設定（保存 {pref['saved_count']} 回）: "
-                    f"`{pref.get('solver', 'PuLP')}` / 各クラスター `{pref['max_items']}件` / 文字上限 `{pref['max_tokens']}` / 多様性 `{pref['div_bonus']}`"
+                    f"`{pref.get('solver', 'PuLP')}` / 各クラスター `{cur_per_cluster}件` / 1件上限 `{cur_max_chars}字` / 多様性 `{cur_div_level}/5`"
                 )
             else:
                 st.caption("良い選出バランスが見つかったら、右のボタンで次回以降のデフォルト設定として記憶できます。")
@@ -1324,7 +1336,7 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
                 type="primary", width="stretch", on_click=_set_main_panel, args=("pulp",),
             ):
                 new_pref = {
-                    "max_items": per_cluster_n, "max_tokens": max_tokens, "div_bonus": div_bonus,
+                    "max_items": per_cluster_n, "max_tokens": max_chars, "div_bonus": div_level,
                     "min_one": True, "solver": "PuLP" if solver_choice == pulp_label else "GA",
                     "saved_count": int(pref["saved_count"]) + 1,
                 }
@@ -1336,8 +1348,8 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
         with st.expander("詳細ベンチマークを見る（PuLP vs GA 性能比較）", expanded=False):
             comp = pd.DataFrame(
                 [
-                    {"状態": "表示中" if use_pulp else "-", "手法": "PuLP (厳密解)", "総合価値スコア": pulp_res["objective"], "文字コスト": f"{pulp_res['total_tokens']}/{cur_max_tokens}", "カバー数": pulp_res["clusters_covered"], "計算時間(ms)": pulp_res["elapsed_ms"]},
-                    {"状態": "表示中" if not use_pulp else "-", "手法": "GA (近似解)", "総合価値スコア": ga_res["objective"], "文字コスト": f"{ga_res['total_tokens']}/{cur_max_tokens}", "カバー数": ga_res["clusters_covered"], "計算時間(ms)": ga_res["elapsed_ms"]},
+                    {"状態": "表示中" if use_pulp else "-", "手法": "PuLP (厳密解)", "総合価値スコア": pulp_res["objective"], "合計文字コスト": pulp_res["total_tokens"], "カバー数": pulp_res["clusters_covered"], "計算時間(ms)": pulp_res["elapsed_ms"]},
+                    {"状態": "表示中" if not use_pulp else "-", "手法": "GA (近似解)", "総合価値スコア": ga_res["objective"], "合計文字コスト": ga_res["total_tokens"], "カバー数": ga_res["clusters_covered"], "計算時間(ms)": ga_res["elapsed_ms"]},
                 ]
             )
             st.dataframe(comp, width="stretch", hide_index=True)
@@ -1395,7 +1407,6 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
             active_feedback_clusters=active_cids,
         )
 
-        # いいね数の多さ・返信数の多さ・選んだ2択（人気トピック重視 / 未発見コメント重視）の3要素で注目度を再構成
         if len(rec_df) > 0 and "cluster" in rec_df.columns:
             like_map = {}
             reply_map = {}
@@ -1413,16 +1424,12 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
                 rec_df["ベイズ獲得スコア(UCB)"] = (base_ucb + like_bonus * 0.25 + reply_bonus * 0.6).round(2)
             rec_df = rec_df.sort_values("ベイズ獲得スコア(UCB)", ascending=False).reset_index(drop=True)
 
-        if "感情標準偏差(対立度)" in rec_df.columns:
-            rec_df["感情標準偏差(対立度)"] = np.clip(rec_df["感情標準偏差(対立度)"].astype(float) * 2.0, 0.0, 1.0).round(2)
-
         if "タイプ判定" in rec_df.columns:
             rec_df["タイプ判定"] = rec_df["タイプ判定"].apply(_strip_emojis)
 
-        rec_display = rec_df.drop(columns=["cluster", "類似ブースト"], errors="ignore").rename(
+        rec_display = rec_df.drop(columns=["cluster", "類似ブースト", "感情標準偏差(対立度)"], errors="ignore").rename(
             columns={
                 "島ラベル": "クラスターラベル",
-                "感情標準偏差(対立度)": "賛否の分かれ具合 (1に近いほど賛否両論)",
                 "深掘り学習回数": "あなたの注目マーク数",
                 "ベイズ獲得スコア(UCB)": "次に見るべき注目度",
             }
@@ -1433,9 +1440,6 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
                 "クラスターラベル": st.column_config.TextColumn(help="似ているコメント同士をまとめた話題グループ名です。"),
                 "タイプ判定": st.column_config.TextColumn(help="賛否が割れている議論グループか、共感が集まるグループかの判定結果です。"),
                 "コメント数": st.column_config.NumberColumn(help="そのグループに含まれるコメントの総数です。"),
-                "賛否の分かれ具合 (1に近いほど賛否両論)": st.column_config.NumberColumn(
-                    help="0.00〜1.00の範囲で、1に近いほどポジティブとネガティブが激しく混在（賛否両論）していることを示します。",
-                ),
                 "あなたの注目マーク数": st.column_config.NumberColumn(help="あなたが下の『有用として学習』を押して注目マークを付けた回数です。"),
                 "次に見るべき注目度": st.column_config.NumberColumn(help="いいね数の多さ・返信数の多さ・選択した重視方針（人気トピック重視 / 未発見コメント重視）の3要素を合算したスコアです。"),
             },
@@ -1518,7 +1522,6 @@ def render_style_and_flow_section(df: pd.DataFrame, exclude_terms: list[str] | N
         cluster_n = len(sub_df)
         top2_body = sub_df.sort_values("like_count", ascending=False).head(2)
 
-        # 上段：本文の全体割合・頻出語・共起語を横幅いっぱいに整理（下段のコメント上下ズレを防止）
         pct_of_all = cluster_n / all_total_n * 100.0
         avg_l = float(sub_df["text"].astype(str).str.len().mean()) if cluster_n else 0.0
         freq_kws = extract_stage_keywords(sub_df["text"].tolist(), top_n=3, exclude_terms=exclude_terms)
@@ -1541,7 +1544,6 @@ def render_style_and_flow_section(df: pd.DataFrame, exclude_terms: list[str] | N
 
         st.divider()
 
-        # 下段：1位・2位それぞれを行ごとに「前 → 本文 → 後」で完全水平同期表示
         hdr_p, hdr_a1, hdr_b, hdr_a2, hdr_n = st.columns([3, 0.3, 3.4, 0.3, 3])
         with hdr_p:
             st.markdown("**前（直前コメント）**")
@@ -1714,7 +1716,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     exclude_terms = st.session_state.get("active_exclude_terms", [])
     gemini_key = _get_gemini_api_key_silent()
     with st.spinner("コメントのクラスターを計算中..."):
-        cached_df, backend_name, diversity_metrics = _cached_recluster(
+        cached_df, backend_name, _ = _cached_recluster(
             filtered,
             n_clusters=int(cp["n_clusters"]),
             min_similarity=float(cp["min_sim"]),
@@ -1946,21 +1948,8 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     if not map_mode.startswith("話題") and int(working_df["reply_count"].max()) == 0:
         st.caption("補足：現在の蓄積データは返信数がすべて 0 件のため、横軸 0 の位置に縦並びで表示されています（API直接取得やサンプルで横方向にも広がります）。")
 
-    # 3. クラスター別 コメント数・感情構成サマリー ＋ 多様性指標（1行）
+    # 3. クラスター別 コメント数・感情構成サマリー
     st.markdown("**クラスター別 コメント数・感情構成サマリー**")
-    sil_val = diversity_metrics.get("silhouette")
-    max_sim_val = diversity_metrics.get("max_centroid_sim")
-    div_warn = str(diversity_metrics.get("warning", "") or "")
-    metric_parts = []
-    if sil_val is not None:
-        metric_parts.append(f"クラスター分離度（シルエット）: `{sil_val:.3f}`（高いほど明確に分離）")
-    if max_sim_val is not None:
-        metric_parts.append(f"クラスター間最大類似度: `{max_sim_val:.3f}`（低いほど話題が多様）")
-    if metric_parts:
-        st.caption(" ｜ ".join(metric_parts))
-    if div_warn:
-        st.caption(f"⚠ {div_warn}")
-
     summary_tbl = _build_cluster_summary_table(working_df)
     st.dataframe(
         summary_tbl, width="stretch", hide_index=True,
@@ -2003,7 +1992,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         "各クラスターの投稿スタイル・感情比率を大きなグラフで比較し、対象クラスター（または全体）の頻出語・共起語と本文1位・2位の前後コメントを確認できます。",
     )
     with st.expander(
-        "3. クラスター別・傾向比較 ＆ 会話の流れ",
+        "3. クラスター別のコメント傾向比較 ＆ 会話の流れ",
         expanded=(st.session_state.get("active_main_panel") == "discover"),
     ):
         render_style_and_flow_section(working_df, exclude_terms=exclude_terms)
