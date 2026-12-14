@@ -2,6 +2,7 @@ import json
 import os
 import re
 from collections import Counter
+from itertools import combinations
 from typing import Any
 
 import numpy as np
@@ -714,3 +715,20 @@ def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
 
     out["posting_style"] = styles
     return out
+
+def extract_cooccurrence_pairs(
+    texts: list[str],
+    top_n: int = 3,
+    exclude_terms: list[str] | None = None,
+) -> list[str]:
+    """同一コメント内で共起する単語ペアの上位 top_n 件を '語A × 語B' 形式で返す"""
+    ex_set = _normalize_exclude_terms(exclude_terms)
+    pair_counts: Counter = Counter()
+    for t in texts:
+        uniq_tokens = sorted(set(_tokenize_japanese_words(str(t), exclude_set=ex_set)))
+        if len(uniq_tokens) >= 2:
+            for a, b in combinations(uniq_tokens[:15], 2):
+                pair_counts[(a, b)] += 1
+    if not pair_counts:
+        return []
+    return [f"{a} × {b}" for (a, b), _ in pair_counts.most_common(top_n)]

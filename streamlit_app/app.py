@@ -28,6 +28,7 @@ from nlp_analysis import (
     classify_posting_styles,
     describe_umap_axes,
     enrich_sentiment_columns,
+    extract_cooccurrence_pairs,
     extract_datetime_series,
     extract_stage_keywords,
     parse_top_replies,
@@ -95,6 +96,115 @@ def _get_gemini_api_key_silent() -> str:
     return key
 
 
+def _get_youtube_api_key_silent() -> str:
+    yt_key = str(st.session_state.get("dev_yt_key", "") or os.getenv("YOUTUBE_API_KEY", "")).strip()
+    if not yt_key:
+        try:
+            yt_key = str(st.secrets.get("YOUTUBE_API_KEY", "")).strip()
+        except Exception:
+            yt_key = ""
+    return yt_key
+
+
+def _extract_yt_video_id(url: str) -> str:
+    s = str(url or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|live/)([A-Za-z0-9_-]{11})", s)
+    return m.group(1) if m else ""
+
+
+def _reset_filters_on_new_data() -> None:
+    """新しいデータ取得時に前回のフィルタ条件を引き継がないよう初期化する"""
+    cur_n = int(st.session_state.get("cluster_params", {}).get("n_clusters", 5))
+    cur_sim = float(st.session_state.get("cluster_params", {}).get("min_sim", 0.05))
+    st.session_state["cluster_params"] = {
+        "min_likes": 0,
+        "min_replies": 0,
+        "n_clusters": cur_n,
+        "min_sim": cur_sim,
+        "date_range": None,
+        "global_kws": ["", "", ""],
+        "global_mode": "AND",
+    }
+    for k in ("global_kw_1", "global_kw_2", "global_kw_3"):
+        st.session_state[k] = ""
+    for k in list(st.session_state.keys()):
+        if k.startswith("ikw_"):
+            st.session_state[k] = ""
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _fetch_video_recent_comments_cached(
+    video_id: str,
+    api_key: str,
+    source_title: str = "",
+    channel_title: str = "",
+    video_url: str = "",
+    max_results: int = 100,
+) -> pd.DataFrame:
+    """本文1位・2位の元動画のみ新着順(order=time)で最大100件をオンデマンド取得（1動画=1ユニット）"""
+    if os.getenv("PYTEST_CURRENT_TEST") or not video_id or not api_key or len(video_id) != 11:
+        return pd.DataFrame()
+    try:
+        resp = requests.get(
+            "https://www.googleapis.com/youtube/v3/commentThreads",
+            params={
+                "part": "snippet",
+                "videoId": video_id,
+                "order": "time",
+                "maxResults": min(100, max(20, int(max_results))),
+                "textFormat": "plainText",
+                "key": api_key,
+            },
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            return pd.DataFrame()
+        rows = []
+        for item in resp.json().get("items", []):
+            top = item.get("snippet", {}).get("topLevelComment", {})
+            sn = top.get("snippet", {})
+            txt = str(sn.get("textDisplay", "") or "").strip()
+            if not txt:
+                continue
+            rows.append(
+                {
+                    "comment_id": str(top.get("id", "") or item.get("id", "")),
+                    "text": txt,
+                    "like_count": int(sn.get("likeCount", 0) or 0),
+                    "published_at": str(sn.get("publishedAt", "") or ""),
+                    "platform": "youtube",
+                    "source_title": source_title,
+                    "channel_title": channel_title,
+                    "video_url": video_url or f"https://www.youtube.com/watch?v={video_id}",
+                }
+            )
+        return pd.DataFrame(rows)
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_recluster(
+    df: pd.DataFrame,
+    n_clusters: int,
+    min_similarity: float,
+    exclude_terms: tuple[str, ...],
+    gemini_api_key: str,
+) -> tuple[pd.DataFrame, str, dict]:
+    res = recluster_with_constraints(
+        df,
+        n_clusters=int(n_clusters),
+        min_similarity=float(min_similarity),
+        exclude_terms=list(exclude_terms),
+        gemini_api_key=gemini_api_key or None,
+    )
+    backend = str(res.attrs.get("embedding_backend", "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)"))
+    div_metrics = dict(res.attrs.get("diversity_metrics", {}))
+    return res, backend, div_metrics
+
+
 def _has_youtube_source(df: pd.DataFrame) -> bool:
     if len(df) == 0:
         return False
@@ -147,7 +257,7 @@ def _attach_video_meta(target_df: pd.DataFrame, source_df: pd.DataFrame) -> pd.D
     return out
 
 
-def _format_video_citation_md(row: pd.Series) -> str:
+def _format_video_citation_md(row: pd.Series | dict) -> str:
     title = str(row.get("source_title", "") or "").strip()
     channel = str(row.get("channel_title", "") or "").strip()
     url = str(row.get("video_url", "") or "").strip()
@@ -156,6 +266,71 @@ def _format_video_citation_md(row: pd.Series) -> str:
     label = title if title else url
     linked = f"[{label}]({url})" if url.startswith("http") else label
     return f"{linked}（{channel}）" if channel else linked
+
+
+def _find_prev_next_comments(
+    target_row: pd.Series,
+    full_df: pd.DataFrame,
+    yt_api_key: str,
+    show_yt_meta: bool,
+) -> tuple[dict | None, dict | None, bool]:
+    """対象コメント(本文1位/2位)の投稿順における直前・直後コメントを抽出する"""
+    target_cid = str(target_row.get("comment_id", ""))
+    target_url = str(target_row.get("video_url", "") or "").strip()
+    target_title = str(target_row.get("source_title", "") or "").strip()
+    target_ch = str(target_row.get("channel_title", "") or "").strip()
+
+    # 同一動画のコメントを優先的に母集団とする
+    if target_url and "video_url" in full_df.columns:
+        pool = full_df[full_df["video_url"].fillna("").astype(str) == target_url].copy()
+    elif target_title and "source_title" in full_df.columns:
+        pool = full_df[full_df["source_title"].fillna("").astype(str) == target_title].copy()
+    else:
+        pool = full_df.copy()
+
+    used_recent_api = False
+    if show_yt_meta and yt_api_key and target_url:
+        vid = _extract_yt_video_id(target_url)
+        if vid:
+            recent_df = _fetch_video_recent_comments_cached(
+                vid, yt_api_key, source_title=target_title, channel_title=target_ch, video_url=target_url
+            )
+            if not recent_df.empty:
+                used_recent_api = True
+                keep_cols = [c for c in ("comment_id", "text", "like_count", "published_at", "source_title", "channel_title", "video_url", "top_replies") if c in pool.columns]
+                base_sub = pool[keep_cols].copy()
+                pool = pd.concat([base_sub, recent_df], ignore_index=True)
+                pool = pool.drop_duplicates(subset=["comment_id"], keep="first").reset_index(drop=True)
+
+    dt_series, _ = extract_datetime_series(pool)
+    if dt_series is not None and dt_series.notna().sum() >= 2:
+        pool["_dt_sort"] = dt_series
+        pool = pool.sort_values("_dt_sort", ascending=True, na_position="last").reset_index(drop=True)
+    else:
+        pool = pool.reset_index(drop=True)
+
+    matches = pool.index[pool["comment_id"].astype(str) == target_cid].tolist()
+    if not matches:
+        return None, None, used_recent_api
+
+    pos = matches[0]
+    prev_item = pool.iloc[pos - 1].to_dict() if pos > 0 else None
+    next_item = pool.iloc[pos + 1].to_dict() if pos < len(pool) - 1 else None
+
+    # 直後の親コメントがない場合は、対象コメントへの返信上位1件で補完
+    if next_item is None:
+        reps = parse_top_replies(target_row.get("top_replies"), max_n=1)
+        if reps:
+            next_item = {
+                "text": str(reps[0].get("text", "")),
+                "like_count": int(reps[0].get("like_count", 0) or 0),
+                "source_title": target_title,
+                "channel_title": target_ch,
+                "video_url": target_url,
+                "_is_reply": True,
+            }
+
+    return prev_item, next_item, used_recent_api
 
 
 def _get_ai_only_model_choices() -> list[str]:
@@ -333,9 +508,9 @@ def build_sample_dataset_with_replies() -> pd.DataFrame:
     rng = np.random.default_rng(7)
     base_day = datetime.date(2026, 11, 25)
     sample_videos = [
-        ("公式PV：三冠ストーリー特別映像", "ぱかチューブっ！", "[https://www.youtube.com/watch?v=DEMO_VID_01](https://www.youtube.com/watch?v=DEMO_VID_01)"),
-        ("新育成シナリオ＆ガチャ最新情報まとめ", "ぱかチューブっ！", "[https://www.youtube.com/watch?v=DEMO_VID_02](https://www.youtube.com/watch?v=DEMO_VID_02)"),
-        ("7thイベント ライブダイジェスト映像", "ぱかチューブっ！", "[https://www.youtube.com/watch?v=DEMO_VID_03](https://www.youtube.com/watch?v=DEMO_VID_03)"),
+        ("公式PV：三冠ストーリー特別映像", "ぱかチューブっ！", "https://www.youtube.com/watch?v=DEMO_VID_01"),
+        ("新育成シナリオ＆ガチャ最新情報まとめ", "ぱかチューブっ！", "https://www.youtube.com/watch?v=DEMO_VID_02"),
+        ("7thイベント ライブダイジェスト映像", "ぱかチューブっ！", "https://www.youtube.com/watch?v=DEMO_VID_03"),
     ]
     records = [
         {
@@ -673,18 +848,13 @@ def render_fast_path_sidebar() -> None:
 
     service_url = st.session_state.get(
         "cloud_run_url",
-        os.getenv("CLOUD_RUN_URL", "[https://youtube-fast-path-service-643940969500.us-central1.run.app](https://youtube-fast-path-service-643940969500.us-central1.run.app)"),
+        os.getenv("CLOUD_RUN_URL", "https://youtube-fast-path-service-643940969500.us-central1.run.app"),
     )
     id_token = st.session_state.get("cloud_run_token", "")
-    yt_api_key = st.session_state.get("dev_yt_key", os.getenv("YOUTUBE_API_KEY", ""))
-    if not yt_api_key:
-        try:
-            yt_api_key = str(st.secrets.get("YOUTUBE_API_KEY", ""))
-        except Exception:
-            pass
+    yt_api_key = _get_youtube_api_key_silent()
 
     if selected_mode.startswith("YouTube"):
-        placeholder = "[https://www.youtube.com/](https://www.youtube.com/)@..." if "チャンネル" in selected_mode else "例: ウマ娘 ライブ 演出"
+        placeholder = "https://www.youtube.com/@..." if "チャンネル" in selected_mode else "例: ウマ娘 ライブ 演出"
         target_input = st.sidebar.text_input("対象URL または 検索キーワード", placeholder=placeholder, key="yt_target_input")
         has_target = bool(target_input.strip())
         has_yt_key = bool(yt_api_key.strip())
@@ -728,6 +898,7 @@ def render_fast_path_sidebar() -> None:
                 st.session_state["active_override_df"] = _normalize_cluster_df(df_new)
                 st.session_state["active_override_note"] = f"{_strip_parens(selected_mode)}｜{msg}"
                 st.session_state["active_exclude_terms"] = _parse_exclude_terms(target_input)
+                _reset_filters_on_new_data()
                 st.sidebar.success(msg)
                 st.rerun()
             else:
@@ -736,19 +907,26 @@ def render_fast_path_sidebar() -> None:
         x_query = st.sidebar.text_input("対象キーワード / アカウント名（任意）", placeholder="例: #ウマ娘", key="x_target_label")
         uploaded = st.sidebar.file_uploader("X 拡張機能抽出ファイル (.json / .jsonl / .csv)", type=["json", "jsonl", "csv"], key="x_dom_uploader")
         if uploaded is not None:
-            df_x, msg = parse_x_dom_upload(uploaded.getvalue(), uploaded.name, f"{_strip_parens(selected_mode)} {x_query}".strip())
-            if not df_x.empty:
-                st.session_state["active_override_df"] = _normalize_cluster_df(df_x)
-                st.session_state["active_override_note"] = f"{_strip_parens(selected_mode)}｜{msg}"
-                st.session_state["active_exclude_terms"] = _parse_exclude_terms(x_query)
-                st.sidebar.success(msg)
-            else:
-                st.sidebar.error(msg)
+            upload_sig = f"{uploaded.name}:{uploaded.size}:{x_query}"
+            if st.session_state.get("_last_x_upload_sig") != upload_sig:
+                df_x, msg = parse_x_dom_upload(uploaded.getvalue(), uploaded.name, f"{_strip_parens(selected_mode)} {x_query}".strip())
+                if not df_x.empty:
+                    st.session_state["active_override_df"] = _normalize_cluster_df(df_x)
+                    st.session_state["active_override_note"] = f"{_strip_parens(selected_mode)}｜{msg}"
+                    st.session_state["active_exclude_terms"] = _parse_exclude_terms(x_query)
+                    st.session_state["_last_x_upload_sig"] = upload_sig
+                    _reset_filters_on_new_data()
+                    st.sidebar.success(msg)
+                    st.rerun()
+                else:
+                    st.sidebar.error(msg)
 
     if st.sidebar.button("返信・期間フィルタ付きサンプルで体験", width="stretch", key="btn_load_reply_sample"):
         st.session_state["active_override_df"] = build_sample_dataset_with_replies()
         st.session_state["active_override_note"] = "体験用サンプル（YouTube引用・返信上位3件・投稿日時付き・15件）"
         st.session_state["active_exclude_terms"] = []
+        st.session_state.pop("_last_x_upload_sig", None)
+        _reset_filters_on_new_data()
         st.rerun()
 
     if "active_override_df" in st.session_state:
@@ -756,6 +934,8 @@ def render_fast_path_sidebar() -> None:
             del st.session_state["active_override_df"]
             del st.session_state["active_override_note"]
             st.session_state["active_exclude_terms"] = []
+            st.session_state.pop("_last_x_upload_sig", None)
+            _reset_filters_on_new_data()
             st.rerun()
 
 
@@ -893,7 +1073,7 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
 
 
 def render_sidebar_developer_settings() -> None:
-    default_url = os.getenv("CLOUD_RUN_URL", "[https://youtube-fast-path-service-643940969500.us-central1.run.app](https://youtube-fast-path-service-643940969500.us-central1.run.app)")
+    default_url = os.getenv("CLOUD_RUN_URL", "https://youtube-fast-path-service-643940969500.us-central1.run.app")
     default_yt_key = os.getenv("YOUTUBE_API_KEY", "")
     if not default_yt_key:
         try:
@@ -1214,7 +1394,8 @@ def render_style_and_flow_section(df: pd.DataFrame, exclude_terms: list[str] | N
         return
 
     show_yt_meta = _has_youtube_source(styled_df)
-    t_style, t_flow = st.tabs(["1. 投稿スタイル・感情比較", "2. 会話の流れ（全体傾向 ＆ 上位2件）"])
+    yt_api_key = _get_youtube_api_key_silent()
+    t_style, t_flow = st.tabs(["1. 投稿スタイル・感情比較", "2. 会話の流れ（前・本文・後）"])
 
     with t_style:
         st.info("クラスターごとの投稿スタイルと文脈ポジネガ4分類を、見やすい全幅グラフで比較できます。")
@@ -1246,58 +1427,97 @@ def render_style_and_flow_section(df: pd.DataFrame, exclude_terms: list[str] | N
 
     with t_flow:
         ordered_cids = sort_cluster_ids_special_last(styled_df["cluster"].unique().tolist())
-        island_choices = [str(styled_df[styled_df["cluster"] == c]["cluster_label"].iloc[0]) for c in ordered_cids]
+        all_total_n = max(1, len(styled_df))
+        all_choice_label = f"全体（全クラスター合計・{len(styled_df):,}件）"
+        island_choices = [all_choice_label] + [
+            str(styled_df[styled_df["cluster"] == c]["cluster_label"].iloc[0]) for c in ordered_cids
+        ]
         focus_island = st.selectbox(
-            "会話の流れを見る対象のクラスターを選択",
+            "会話の流れを見る対象を選択（全体 または 個別クラスター）",
             island_choices, key="flow_focus_island", on_change=_set_main_panel, args=("discover",),
         )
-        sub_df = styled_df[styled_df["cluster_label"] == focus_island].copy()
-        total_n = max(1, len(sub_df))
+        sub_df = styled_df.copy() if focus_island == all_choice_label else styled_df[styled_df["cluster_label"] == focus_island].copy()
+        cluster_n = len(sub_df)
+        top2_body = sub_df.sort_values("like_count", ascending=False).head(2)
 
-        is_deep = (sub_df["text"].astype(str).str.len() >= 40) | (sub_df["reply_count"] >= 1)
-        is_emotion = (~is_deep) & (sub_df["polarity"] != "neutral")
-        is_light = (~is_deep) & (~is_emotion)
+        # 本文1位・2位それぞれの直前・直後コメントを投稿順で取得（YouTube鍵あり時は新着順ハイブリッド）
+        prev_items: list[tuple[int, dict | None]] = []
+        next_items: list[tuple[int, dict | None]] = []
+        any_recent_api = False
+        for rank_idx, (_, brow) in enumerate(top2_body.iterrows(), start=1):
+            p_item, n_item, used_api = _find_prev_next_comments(brow, styled_df, yt_api_key, show_yt_meta)
+            prev_items.append((rank_idx, p_item))
+            next_items.append((rank_idx, n_item))
+            any_recent_api = any_recent_api or used_api
 
-        stage1_df = sub_df[is_light]
-        stage2_df = sub_df[is_emotion]
-        stage3_df = sub_df[is_deep]
+        if any_recent_api:
+            st.caption("※ 前・後は本文1位・2位の元動画から新着順コメントをオンデマンド補完し、投稿日時順で直前・直後を抽出しています（追加消費 最大2ユニット）。")
+        else:
+            st.caption("※ 前・後は取得済みデータ内の投稿順（日時なしの場合は出現順）から、本文1位・2位の直前・直後を抽出しています。")
 
-        def _stage_heading(stage_sub: pd.DataFrame) -> str:
-            if len(stage_sub) == 0:
-                return "（該当コメントなし）"
-            kws = extract_stage_keywords(stage_sub["text"].tolist(), top_n=3, exclude_terms=exclude_terms)
-            return "・".join(kws) if kws else "（短文・記号中心）"
+        col_prev, arr1, col_body, arr2, col_next = st.columns([3, 0.3, 3.4, 0.3, 3])
 
-        s1, arr1, s2, arr2, s3 = st.columns([3, 0.3, 3, 0.3, 3])
-        stages = [
-            (s1, stage1_df, 65),
-            (s2, stage2_df, 85),
-            (s3, stage3_df, 110),
-        ]
-        for col, sub, clip_len in stages:
-            with col:
-                heading = _stage_heading(sub)
-                pct = len(sub) / total_n * 100.0
-                avg_l = float(sub["text"].astype(str).str.len().mean()) if len(sub) else 0.0
-                st.markdown(f"**{heading}**")
-                st.metric("全体での割合", f"{pct:.1f}%", delta=f"{len(sub)} / {total_n} 件 (平均{avg_l:.0f}字)", delta_color="off")
-                st.caption("いいね数上位2件:")
-                top2_stage = sub.sort_values("like_count", ascending=False).head(2)
-                if len(top2_stage) == 0:
-                    st.caption("（該当コメントなし）")
-                for idx_ex, (_, ex) in enumerate(top2_stage.iterrows(), start=1):
-                    txt = str(ex["text"])
-                    shown = txt if len(txt) <= clip_len else txt[:clip_len] + "…"
-                    st.caption(f"**{idx_ex}位** (いいね{int(ex['like_count'])}) {shown}")
+        with col_prev:
+            st.markdown("**前（本文1位・2位の直前コメント）**")
+            for rank_idx, item in prev_items:
+                st.caption(f"▼ 本文{rank_idx}位の直前:")
+                if item is None:
+                    st.caption("（直前のコメントは見つかりませんでした）")
+                else:
+                    txt = str(item.get("text", ""))
+                    shown = txt if len(txt) <= 100 else txt[:100] + "…"
+                    st.caption(f"(いいね{int(item.get('like_count', 0) or 0)}) {shown}")
                     if show_yt_meta:
-                        cite_md = _format_video_citation_md(ex)
+                        cite_md = _format_video_citation_md(item)
+                        if cite_md:
+                            st.caption(f"引用元: {cite_md}")
+
+        with col_body:
+            st.markdown("**本文（対象クラスター / 全体）**")
+            pct_of_all = cluster_n / all_total_n * 100.0
+            avg_l = float(sub_df["text"].astype(str).str.len().mean()) if cluster_n else 0.0
+            st.metric(
+                "全体での割合",
+                f"{pct_of_all:.1f}%",
+                delta=f"{cluster_n} / {all_total_n} 件 (平均{avg_l:.0f}字)",
+                delta_color="off",
+            )
+            freq_kws = extract_stage_keywords(sub_df["text"].tolist(), top_n=3, exclude_terms=exclude_terms)
+            cooc_pairs = extract_cooccurrence_pairs(sub_df["text"].tolist(), top_n=3, exclude_terms=exclude_terms)
+            st.caption(f"**頻出語(3):** {'・'.join(freq_kws) if freq_kws else '（抽出なし）'}")
+            st.caption(f"**共起語(3):** {' ／ '.join(cooc_pairs) if cooc_pairs else '（共起ペアなし）'}")
+            st.caption("いいね数上位2件:")
+            if len(top2_body) == 0:
+                st.caption("（該当コメントなし）")
+            for idx_ex, (_, ex) in enumerate(top2_body.iterrows(), start=1):
+                txt = str(ex["text"])
+                shown = txt if len(txt) <= 110 else txt[:110] + "…"
+                st.caption(f"**{idx_ex}位** (いいね{int(ex['like_count'])}) {shown}")
+                if show_yt_meta:
+                    cite_md = _format_video_citation_md(ex)
+                    if cite_md:
+                        st.caption(f"引用元: {cite_md}")
+
+        with col_next:
+            st.markdown("**後（本文1位・2位の直後コメント）**")
+            for rank_idx, item in next_items:
+                st.caption(f"▼ 本文{rank_idx}位の直後:")
+                if item is None:
+                    st.caption("（直後のコメントは見つかりませんでした）")
+                else:
+                    prefix = "[返信] " if item.get("_is_reply") else ""
+                    txt = str(item.get("text", ""))
+                    shown = txt if len(txt) <= 100 else txt[:100] + "…"
+                    st.caption(f"{prefix}(いいね{int(item.get('like_count', 0) or 0)}) {shown}")
+                    if show_yt_meta:
+                        cite_md = _format_video_citation_md(item)
                         if cite_md:
                             st.caption(f"引用元: {cite_md}")
 
         with arr1:
-            st.markdown("<div style='text-align:center; font-size:20px; padding-top:65px;'>-></div>", unsafe_allow_html=True)
+            st.markdown("<div style='text-align:center; font-size:20px; padding-top:85px;'>-></div>", unsafe_allow_html=True)
         with arr2:
-            st.markdown("<div style='text-align:center; font-size:20px; padding-top:65px;'>-></div>", unsafe_allow_html=True)
+            st.markdown("<div style='text-align:center; font-size:20px; padding-top:85px;'>-></div>", unsafe_allow_html=True)
 
 
 def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> pd.DataFrame:
@@ -1411,16 +1631,15 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     exclude_terms = st.session_state.get("active_exclude_terms", [])
     gemini_key = _get_gemini_api_key_silent()
     with st.spinner("コメントのクラスターを計算中..."):
-        working_df = recluster_with_constraints(
+        cached_df, backend_name, diversity_metrics = _cached_recluster(
             filtered,
             n_clusters=int(cp["n_clusters"]),
             min_similarity=float(cp["min_sim"]),
-            exclude_terms=exclude_terms,
+            exclude_terms=tuple(exclude_terms),
             gemini_api_key=gemini_key,
         )
-    st.session_state["last_embedding_backend"] = working_df.attrs.get(
-        "embedding_backend", "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)"
-    )
+        working_df = cached_df.copy()
+    st.session_state["last_embedding_backend"] = backend_name
 
     all_cluster_ids = sort_cluster_ids_special_last(working_df["cluster"].unique().tolist())
     per_cluster_kws: dict[int, list[str]] = {}
@@ -1489,6 +1708,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     # 1. 上位エンゲージメントコメント (行クリックで返信上位3件 ＋ 末尾に全クラスターいいね上位3件)
     _, _, summary_map = get_active_summary_model_and_map(working_df)
     st.subheader("上位エンゲージメントコメント (行クリックで返信上位3件)")
+    st.caption("※ 各クラスターの上位コメントに続き、全クラスター中のいいね上位3件（【全体TOP1〜3】）を表の最下部に表示しています。")
 
     ranked_base = working_df.copy()
     ranked_base["learning_boost"] = comment_boost.values if len(comment_boost) == len(ranked_base) else 0.0
@@ -1500,7 +1720,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     else:
         ranked = _sort_df_cluster_order(ranked)
 
-    # 全クラスターの中で最もいいね数が多かった上位3コメントを末尾へ追加
     ranked["_orig_cluster_label"] = ranked["cluster_label"].astype(str)
     overall_top3 = ranked_base.sort_values("like_count", ascending=False).head(3).copy()
     if len(overall_top3) > 0:
@@ -1664,8 +1883,21 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     if not map_mode.startswith("話題") and int(working_df["reply_count"].max()) == 0:
         st.caption("補足：現在の蓄積データは返信数がすべて 0 件のため、横軸 0 の位置に縦並びで表示されています（API直接取得やサンプルで横方向にも広がります）。")
 
-    # 3. クラスター別 コメント数・感情構成サマリー
+    # 3. クラスター別 コメント数・感情構成サマリー ＋ 多様性指標（1行）
     st.markdown("**クラスター別 コメント数・感情構成サマリー**")
+    sil_val = diversity_metrics.get("silhouette")
+    max_sim_val = diversity_metrics.get("max_centroid_sim")
+    div_warn = str(diversity_metrics.get("warning", "") or "")
+    metric_parts = []
+    if sil_val is not None:
+        metric_parts.append(f"クラスター分離度（シルエット）: `{sil_val:.3f}`（高いほど明確に分離）")
+    if max_sim_val is not None:
+        metric_parts.append(f"クラスター間最大類似度: `{max_sim_val:.3f}`（低いほど話題が多様）")
+    if metric_parts:
+        st.caption(" ｜ ".join(metric_parts))
+    if div_warn:
+        st.caption(f"⚠ {div_warn}")
+
     summary_tbl = _build_cluster_summary_table(working_df)
     st.dataframe(
         summary_tbl, width="stretch", hide_index=True,
@@ -1705,7 +1937,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
 
     render_hover_tip(
         "パネル3の概要（カーソルを合わせる）",
-        "各クラスターの投稿スタイル・感情比率を大きなグラフで比較し、クラスター全コメントの会話変化傾向と上位2件を確認できます。",
+        "各クラスターの投稿スタイル・感情比率を大きなグラフで比較し、対象クラスター（または全体）の頻出語・共起語と本文1位・2位の前後コメントを確認できます。",
     )
     with st.expander(
         "3. クラスター別・傾向比較 ＆ 会話の流れ",
