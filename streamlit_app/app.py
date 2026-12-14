@@ -201,7 +201,7 @@ def _cached_recluster(
     )
     res = classify_posting_styles(res)
     if gemini_api_key:
-        res = refine_context_with_gemini(res, gemini_api_key=gemini_api_key, max_items=80)
+        res = refine_context_with_gemini(res, gemini_api_key=gemini_api_key, max_items=120)
     backend = str(res.attrs.get("embedding_backend", "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)"))
     div_metrics = dict(res.attrs.get("diversity_metrics", {}))
     return res, backend, div_metrics
@@ -358,7 +358,6 @@ def _solve_per_cluster_portfolio(
         sub = work_df[mask].copy()
         sub_boost = learning_boost[mask] if (learning_boost is not None and len(learning_boost) == len(work_df)) else None
 
-        # 各代表コメント1件あたりの文字数上限を適用（全件超過時は短いコメントへ安全フォールバック）
         len_mask = sub["text"].astype(str).str.len() <= int(max_chars_per_comment)
         if len_mask.any():
             cand = sub[len_mask].copy()
@@ -856,7 +855,6 @@ def _get_learning_controls() -> tuple[dict[int, dict[str, float]], bool, list[in
     return fb, bool(st.session_state["apply_learning_effect"]), valid_active
 
 
-# --- コールバック群 ---
 def _set_main_panel(name: str | None) -> None:
     st.session_state["active_main_panel"] = name
 
@@ -1424,10 +1422,10 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
                 rec_df["ベイズ獲得スコア(UCB)"] = (base_ucb + like_bonus * 0.25 + reply_bonus * 0.6).round(2)
             rec_df = rec_df.sort_values("ベイズ獲得スコア(UCB)", ascending=False).reset_index(drop=True)
 
-        if "タイプ判定" in rec_df.columns:
-            rec_df["タイプ判定"] = rec_df["タイプ判定"].apply(_strip_emojis)
-
-        rec_display = rec_df.drop(columns=["cluster", "類似ブースト", "感情標準偏差(対立度)"], errors="ignore").rename(
+        rec_display = rec_df.drop(
+            columns=["cluster", "類似ブースト", "感情標準偏差(対立度)", "タイプ判定"],
+            errors="ignore",
+        ).rename(
             columns={
                 "島ラベル": "クラスターラベル",
                 "深掘り学習回数": "あなたの注目マーク数",
@@ -1438,7 +1436,6 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
             rec_display, width="stretch", hide_index=True,
             column_config={
                 "クラスターラベル": st.column_config.TextColumn(help="似ているコメント同士をまとめた話題グループ名です。"),
-                "タイプ判定": st.column_config.TextColumn(help="賛否が割れている議論グループか、共感が集まるグループかの判定結果です。"),
                 "コメント数": st.column_config.NumberColumn(help="そのグループに含まれるコメントの総数です。"),
                 "あなたの注目マーク数": st.column_config.NumberColumn(help="あなたが下の『有用として学習』を押して注目マークを付けた回数です。"),
                 "次に見るべき注目度": st.column_config.NumberColumn(help="いいね数の多さ・返信数の多さ・選択した重視方針（人気トピック重視 / 未発見コメント重視）の3要素を合算したスコアです。"),
@@ -1485,6 +1482,14 @@ def render_style_and_flow_section(df: pd.DataFrame, exclude_terms: list[str] | N
         fig_style = px.bar(
             cross_style, x="cluster_label", y="件数", color="posting_style",
             barmode="stack", title="クラスターごとの投稿スタイル構成比",
+            color_discrete_map={
+                "称賛・熱狂": "#16A34A",
+                "批判・改善要望": "#E63946",
+                "長文考察・解説": "#1D4ED8",
+                "質問・議論": "#9333EA",
+                "見どころ共有（タイムスタンプ）": "#06B6D4",
+                "雑談・その他": "#94A3B8",
+            },
         )
         fig_style.update_layout(
             xaxis_title="クラスターラベル", yaxis_title="コメント数", height=420,
@@ -1789,7 +1794,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     comment_boost = compute_learning_comment_boost(working_df, island_feedback=fb, apply_learning=apply_learning, active_feedback_clusters=active_cids)
     has_active_boost = bool(apply_learning and len(active_cids) > 0 and float(comment_boost.max() if len(comment_boost) else 0.0) > 0.0)
 
-    # 1. 上位エンゲージメントコメント (行クリックで返信上位3件 ＋ 末尾に全クラスターいいね上位3件)
     _, _, summary_map = get_active_summary_model_and_map(working_df)
     st.subheader("上位エンゲージメントコメント (行クリックで返信上位3件)")
 
@@ -1880,7 +1884,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                 else:
                     st.caption("このコメントには返信データがありません。")
 
-    # 2. コメントのクラスター分布（図）
     map_mode = st.radio(
         "メイングラフの表示切替",
         [
@@ -1948,7 +1951,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     if not map_mode.startswith("話題") and int(working_df["reply_count"].max()) == 0:
         st.caption("補足：現在の蓄積データは返信数がすべて 0 件のため、横軸 0 の位置に縦並びで表示されています（API直接取得やサンプルで横方向にも広がります）。")
 
-    # 3. クラスター別 コメント数・感情構成サマリー
     st.markdown("**クラスター別 コメント数・感情構成サマリー**")
     summary_tbl = _build_cluster_summary_table(working_df)
     st.dataframe(
@@ -1963,7 +1965,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         },
     )
 
-    # サブ機能セクション見出し ＋ ホバー概要付き 3 統合パネル
     st.divider()
     st.markdown("#### サブ：分析や集計の補足機能")
 

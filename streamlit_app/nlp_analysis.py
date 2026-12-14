@@ -37,7 +37,6 @@ NEG_LEXICON = {
     "bad": 0.8, "worst": 1.0, "hate": 1.0, "terrible": 0.9, "boring": 0.8, "disappointed": 0.8,
 }
 
-# 推し語り特有の「尊すぎてしんどい」「無理、泣いた」などの肯定文脈表現
 FAN_PRAISE_SOFTEN_NEG = {"しんどい", "無理", "つらい", "辛い", "やばい"}
 FAN_PRAISE_TRIGGERS = ("尊", "泣いた", "泣ける", "可愛", "かわい", "美し", "好き", "最高", "神")
 
@@ -53,13 +52,12 @@ POLARITY_JA_MAP = {
 }
 
 VALID_POSTING_STYLES = (
-    "タイムスタンプ共有型（見どころ案内）",
-    "議論・質問型（会話・意見交換）",
-    "長文考察・感想型（詳細な文脈記述）",
-    "両面評価・葛藤型（ポジネガ混在）",
-    "批判・改善要望型（ネガティブ文脈）",
-    "熱狂・共感リアクション型（短文称賛）",
-    "一般短文・その他型",
+    "称賛・熱狂",
+    "批判・改善要望",
+    "長文考察・解説",
+    "質問・議論",
+    "見どころ共有（タイムスタンプ）",
+    "雑談・その他",
 )
 
 DATETIME_CANDIDATE_COLS = (
@@ -310,7 +308,6 @@ def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
         for word, val in NEG_LEXICON.items():
             neg_idx = low.find(word)
             if neg_idx != -1:
-                # 逆接がなく同一節内に強い推し称賛語がある場合の「しんどい・無理」は肯定文脈として扱う
                 if (not has_adversative) and has_praise_in_clause and (word in FAN_PRAISE_SOFTEN_NEG):
                     pos_total += val * 0.35 * w * boost
                     continue
@@ -373,7 +370,7 @@ def enrich_sentiment_columns(df: pd.DataFrame) -> pd.DataFrame:
 def refine_context_with_gemini(
     df: pd.DataFrame,
     gemini_api_key: str | None = None,
-    max_items: int = 80,
+    max_items: int = 120,
 ) -> pd.DataFrame:
     """GEMINI_API_KEY がある場合のみ、上位コメントの文脈ポジネガ・投稿スタイルをバッチ補完する（失敗時はそのまま返却）"""
     if os.getenv("PYTEST_CURRENT_TEST") or len(df) == 0:
@@ -400,6 +397,7 @@ def refine_context_with_gemini(
             ]
             prompt = (
                 "以下のSNSコメントを文脈（皮肉・推し語りの肯定表現・逆接）を踏まえて分類し、JSON配列のみで返してください。\n"
+                "style は複数の要素が混ざる場合でも、書き手が最も強く伝えたい主目的（一番強い個性）を1つだけ選んでください。\n"
                 "各要素のキー: id(int), pos(0.0〜1.0), neg(0.0〜1.0), "
                 "polarity('positive'|'negative'|'both'|'neutral'), "
                 f"style({list(VALID_POSTING_STYLES)}のいずれか)\n"
@@ -849,11 +847,12 @@ def parse_top_replies(raw_replies: Any, max_n: int = 3) -> list[dict[str, Any]]:
 
 
 def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
+    """各コメントの特徴スコアを全カテゴリで算出し、最も強い個性（主目的）を1つ採用する"""
     out = df.copy()
     if len(out) == 0:
         out["posting_style"] = []
         return out
-    if "posting_style" in out.columns and out["posting_style"].notna().all():
+    if "posting_style" in out.columns and out["posting_style"].isin(VALID_POSTING_STYLES).all():
         return out
 
     styles = []
@@ -861,26 +860,56 @@ def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
         text = str(row.get("text", "")).strip()
         length = len(text)
         replies = int(row.get("reply_count", 0) or 0)
+        pos_score = float(row.get("pos_score", 0.0) or 0.0)
+        neg_score = float(row.get("neg_score", 0.0) or 0.0)
         polarity = str(row.get("polarity", "neutral"))
-        has_timestamp = bool(re.search(r"\b\d{1,2}:\d{2}\b", text))
-        has_excitement = bool(re.search(r"[!！ww草]+", text))
-        has_real_question = ("?" in text or "？" in text) and length >= 14
-        has_analysis_cue = any(cue in text for cue in ("考察", "理由", "つまり", "構造", "比較", "演出面", "背景", "伏線"))
 
-        if has_timestamp:
-            styles.append("タイムスタンプ共有型（見どころ案内）")
-        elif replies >= 2 or has_real_question:
-            styles.append("議論・質問型（会話・意見交換）")
-        elif length >= 55 or (length >= 30 and has_analysis_cue):
-            styles.append("長文考察・感想型（詳細な文脈記述）")
-        elif polarity == "both":
-            styles.append("両面評価・葛藤型（ポジネガ混在）")
-        elif polarity == "negative":
-            styles.append("批判・改善要望型（ネガティブ文脈）")
-        elif has_excitement or polarity == "positive":
-            styles.append("熱狂・共感リアクション型（短文称賛）")
-        else:
-            styles.append("一般短文・その他型")
+        has_ts = bool(re.search(r"\b(?:\d{1,2}:)?\d{1,2}:\d{2}\b", text))
+        scene_cues = sum(1 for w in ("ここ", "シーン", "秒", "分", "場面", "リピート") if w in text)
+        score_highlight = (4.0 if has_ts else 0.0) + (0.6 if (has_ts and scene_cues > 0) else 0.0)
+
+        req_cues = sum(
+            1 for w in ("改善", "修正", "やめて", "してほしい", "直して", "ひどい", "最悪", "課金圧", "渋い", "きつい", "不満", "劣化", "改悪", "残念", "つらい")
+            if w in text
+        )
+        score_crit = (
+            neg_score * 2.8
+            + req_cues * 0.9
+            + (0.7 if polarity == "negative" else 0.0)
+            + (0.3 if (polarity == "both" and neg_score >= pos_score) else 0.0)
+        )
+
+        analysis_cues = sum(
+            1 for w in ("考察", "理由", "つまり", "構造", "比較", "演出", "カメラワーク", "背景", "伏線", "解説", "史実", "元ネタ", "モチーフ", "構成", "表現", "対比", "緻密", "完成度")
+            if w in text
+        )
+        score_analysis = min(analysis_cues, 3) * 0.95 + (1.5 if length >= 55 else (0.7 if length >= 40 else 0.0))
+
+        q_cues = sum(1 for w in ("どう思", "なぜ", "なんで", "誰か", "教えて", "ですか", "かな？", "思う？", "議論", "意見") if w in text)
+        has_real_q = ("?" in text or "？" in text) and length >= 14
+        score_discuss = (1.6 if has_real_q else 0.0) + q_cues * 0.9 + (1.1 if replies >= 3 else (0.6 if replies >= 2 else 0.0))
+
+        praise_cues = sum(
+            1 for w in ("最高", "神", "鳥肌", "泣いた", "感動", "好き", "尊い", "可愛い", "美しい", "ありがとう", "優勝", "素晴らしい", "凄い", "すごい")
+            if w in text
+        )
+        has_ex = bool(re.search(r"[!！]", text))
+        score_praise = (
+            pos_score * 2.5
+            + min(praise_cues, 3) * 0.65
+            + (0.4 if (has_ex and pos_score >= 0.25) else 0.0)
+            + (0.5 if polarity == "positive" else 0.0)
+        )
+
+        candidate_scores = {
+            "見どころ共有（タイムスタンプ）": score_highlight,
+            "批判・改善要望": score_crit,
+            "長文考察・解説": score_analysis,
+            "質問・議論": score_discuss,
+            "称賛・熱狂": score_praise,
+        }
+        best_style, best_val = max(candidate_scores.items(), key=lambda kv: kv[1])
+        styles.append(best_style if best_val >= 0.9 else "雑談・その他")
 
     out["posting_style"] = styles
     return out
