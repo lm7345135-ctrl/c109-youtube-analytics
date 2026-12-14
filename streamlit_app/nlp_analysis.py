@@ -11,6 +11,7 @@ from scipy.sparse import hstack
 from sklearn.cluster import KMeans
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics import silhouette_score
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.preprocessing import normalize
 
@@ -36,6 +37,10 @@ NEG_LEXICON = {
     "bad": 0.8, "worst": 1.0, "hate": 1.0, "terrible": 0.9, "boring": 0.8, "disappointed": 0.8,
 }
 
+# 推し語り特有の「尊すぎてしんどい」「無理、泣いた」などの肯定文脈表現
+FAN_PRAISE_SOFTEN_NEG = {"しんどい", "無理", "つらい", "辛い", "やばい"}
+FAN_PRAISE_TRIGGERS = ("尊", "泣いた", "泣ける", "可愛", "かわい", "美し", "好き", "最高", "神")
+
 NEGATION_PATTERNS = ("ない", "なく", "じゃな", "ではな", "ません", "ず", "not ", "never ", "no ")
 INTENSIFIERS = ("マジで", "本当に", "超", "すごく", "めっちゃ", "過去最高", "ガチで", "honestly", "really", "so ")
 ADVERSATIVES = ("けど", "けれど", "だが", "しかし", "のに", "が、", "but ", "however")
@@ -46,6 +51,16 @@ POLARITY_JA_MAP = {
     "both": "両方（混在）",
     "neutral": "いずれでもない（中立）",
 }
+
+VALID_POSTING_STYLES = (
+    "タイムスタンプ共有型（見どころ案内）",
+    "議論・質問型（会話・意見交換）",
+    "長文考察・感想型（詳細な文脈記述）",
+    "両面評価・葛藤型（ポジネガ混在）",
+    "批判・改善要望型（ネガティブ文脈）",
+    "熱狂・共感リアクション型（短文称賛）",
+    "一般短文・その他型",
+)
 
 DATETIME_CANDIDATE_COLS = (
     "published_at",
@@ -61,8 +76,18 @@ COMMON_STOP_WORDS = {
     "https", "http", "さん", "本当", "ほんと", "マジ", "めっちゃ", "すぎ", "すぎる",
     "www", "ｗｗ", "今回", "自分", "みんな", "とこ", "ところ", "やつ",
     "する", "して", "した", "なる", "ある", "いる", "ない", "いい", "良い",
+    "思い", "思った", "見たい", "見た", "言った", "行った", "なった", "だった",
     "the", "and", "for", "that", "this", "with", "from", "just", "very",
 }
+
+JAPANESE_TOKEN_PATTERN = re.compile(
+    r"[ァ-ヶー]{2,}[一-龥]{1,4}"
+    r"|[一-龥]{1,4}[ァ-ヶー]{2,}"
+    r"|[一-龥]{1,3}(?:らしい|しい|ない|たい|った|いた|い)"
+    r"|[ァ-ヶー]{2,}"
+    r"|[一-龥]{2,}"
+    r"|[A-Za-z]{3,}"
+)
 
 
 def _clean_text_for_nlp(text: str) -> str:
@@ -97,8 +122,9 @@ def _is_excluded_token(token: str, exclude_set: set[str]) -> bool:
 
 
 def _tokenize_japanese_words(text: str, exclude_set: set[str] | None = None) -> list[str]:
+    """複合語・送り仮名付き表現を優先保持する軽量トークナイザ"""
     cleaned = _clean_text_for_nlp(text)
-    raw_tokens = re.findall(r"[ァ-ヶー]{2,}|[一-龥]{2,}|[A-Za-z]{3,}", cleaned)
+    raw_tokens = JAPANESE_TOKEN_PATTERN.findall(cleaned)
     ex = exclude_set or set()
     return [w for w in raw_tokens if not _is_excluded_token(w, ex)]
 
@@ -203,6 +229,47 @@ def _build_dense_semantic_vectors(
     return np.asarray(dense, dtype=np.float32), "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)"
 
 
+def _evaluate_cluster_diversity(
+    dense_vecs: np.ndarray,
+    labels: np.ndarray,
+    centroids_norm: np.ndarray,
+) -> dict[str, Any]:
+    """クラスターの分離度（シルエット係数）と重心間の最大類似度を定量評価する"""
+    normal_mask = labels != -1
+    normal_labels = labels[normal_mask]
+    unique_normal = sorted(int(c) for c in set(normal_labels.tolist()))
+
+    sil: float | None = None
+    if len(unique_normal) >= 2 and len(normal_labels) > len(unique_normal):
+        try:
+            sil = round(float(silhouette_score(dense_vecs[normal_mask], normal_labels, metric="cosine")), 3)
+        except Exception:
+            sil = None
+
+    max_c_sim: float | None = None
+    if len(unique_normal) >= 2:
+        try:
+            sub_centroids = centroids_norm[unique_normal]
+            sim_mat = cosine_similarity(sub_centroids)
+            np.fill_diagonal(sim_mat, -1.0)
+            max_c_sim = round(float(np.max(sim_mat)), 3)
+        except Exception:
+            max_c_sim = None
+
+    warning = ""
+    if max_c_sim is not None and max_c_sim >= 0.78:
+        warning = "似た話題のクラスター同士が存在します。クラスター形成数を 1〜2 減らすと違いがより明確になります。"
+    elif sil is not None and sil < 0.05:
+        warning = "話題の境界がやや重なっています。クラスター形成数を減らすか、単語フィルタでテーマを絞ると分離しやすくなります。"
+
+    return {
+        "silhouette": sil,
+        "max_centroid_sim": max_c_sim,
+        "n_normal_clusters": len(unique_normal),
+        "warning": warning,
+    }
+
+
 def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
     s = str(text).strip()
     if not s:
@@ -213,12 +280,14 @@ def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
 
     clauses = [s]
     weights = [1.0]
+    has_adversative = False
     for adv in ADVERSATIVES:
         if adv in s.lower():
             idx = s.lower().rfind(adv)
             if 0 < idx < len(s) - 2:
                 clauses = [s[:idx], s[idx + len(adv):]]
                 weights = [0.75, 1.25]
+                has_adversative = True
                 break
 
     pos_total = 0.0
@@ -227,6 +296,7 @@ def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
     for clause, w in zip(clauses, weights):
         low = clause.lower()
         boost = 1.25 if any(it in low for it in INTENSIFIERS) else 1.0
+        has_praise_in_clause = any(tr in clause for tr in FAN_PRAISE_TRIGGERS)
 
         for word, val in POS_LEXICON.items():
             pos_idx = low.find(word)
@@ -240,6 +310,10 @@ def score_context_sentiment(text: str, likes: int = 0) -> dict[str, Any]:
         for word, val in NEG_LEXICON.items():
             neg_idx = low.find(word)
             if neg_idx != -1:
+                # 逆接がなく同一節内に強い推し称賛語がある場合の「しんどい・無理」は肯定文脈として扱う
+                if (not has_adversative) and has_praise_in_clause and (word in FAN_PRAISE_SOFTEN_NEG):
+                    pos_total += val * 0.35 * w * boost
+                    continue
                 window = low[neg_idx : neg_idx + len(word) + 8]
                 if any(ng in window for ng in NEGATION_PATTERNS):
                     pos_total += val * 0.65 * w * boost
@@ -296,6 +370,77 @@ def enrich_sentiment_columns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def refine_context_with_gemini(
+    df: pd.DataFrame,
+    gemini_api_key: str | None = None,
+    max_items: int = 80,
+) -> pd.DataFrame:
+    """GEMINI_API_KEY がある場合のみ、上位コメントの文脈ポジネガ・投稿スタイルをバッチ補完する（失敗時はそのまま返却）"""
+    if os.getenv("PYTEST_CURRENT_TEST") or len(df) == 0:
+        return df
+    key = (gemini_api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+    if not key:
+        return df
+
+    out = df.copy()
+    target_indices = out.sort_values("like_count", ascending=False).head(max(1, int(max_items))).index.tolist()
+    if not target_indices:
+        return out
+
+    try:
+        from google import genai  # type: ignore
+
+        client = genai.Client(api_key=key)
+        batch_size = 40
+        for start in range(0, len(target_indices), batch_size):
+            batch_idx = target_indices[start : start + batch_size]
+            payload = [
+                {"id": i, "text": str(out.at[row_idx, "text"])[:220]}
+                for i, row_idx in enumerate(batch_idx)
+            ]
+            prompt = (
+                "以下のSNSコメントを文脈（皮肉・推し語りの肯定表現・逆接）を踏まえて分類し、JSON配列のみで返してください。\n"
+                "各要素のキー: id(int), pos(0.0〜1.0), neg(0.0〜1.0), "
+                "polarity('positive'|'negative'|'both'|'neutral'), "
+                f"style({list(VALID_POSTING_STYLES)}のいずれか)\n"
+                f"対象: {json.dumps(payload, ensure_ascii=False)}"
+            )
+            resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+            raw = str(getattr(resp, "text", "")).strip()
+            m = re.search(r"\[.*\]", raw, re.DOTALL)
+            if not m:
+                continue
+            parsed = json.loads(m.group(0))
+            if not isinstance(parsed, list):
+                continue
+            for item in parsed:
+                if not isinstance(item, dict):
+                    continue
+                local_id = item.get("id")
+                if not isinstance(local_id, int) or not (0 <= local_id < len(batch_idx)):
+                    continue
+                row_idx = batch_idx[local_id]
+                pos_v = float(np.clip(float(item.get("pos", out.at[row_idx, "pos_score"])), 0.0, 1.0))
+                neg_v = float(np.clip(float(item.get("neg", out.at[row_idx, "neg_score"])), 0.0, 1.0))
+                pol_v = str(item.get("polarity", out.at[row_idx, "polarity"]))
+                if pol_v not in POLARITY_JA_MAP:
+                    pol_v = str(out.at[row_idx, "polarity"])
+                style_v = str(item.get("style", ""))
+
+                out.at[row_idx, "pos_score"] = round(pos_v, 3)
+                out.at[row_idx, "neg_score"] = round(neg_v, 3)
+                out.at[row_idx, "sentiment"] = round(float(np.clip(0.5 + 0.48 * (pos_v - neg_v), 0.02, 0.98)), 3)
+                out.at[row_idx, "polarity"] = pol_v
+                out.at[row_idx, "polarity_ja"] = POLARITY_JA_MAP[pol_v]
+                out.at[row_idx, "pos_neg_ratio"] = f"ポジ {pos_v:.2f} : ネガ {neg_v:.2f}"
+                if style_v in VALID_POSTING_STYLES and "posting_style" in out.columns:
+                    out.at[row_idx, "posting_style"] = style_v
+    except Exception:
+        return df
+
+    return out
+
+
 def extract_stage_keywords(texts: list[str], top_n: int = 4, exclude_terms: list[str] | None = None) -> list[str]:
     ex_set = _normalize_exclude_terms(exclude_terms)
     tokens: list[str] = []
@@ -304,6 +449,24 @@ def extract_stage_keywords(texts: list[str], top_n: int = 4, exclude_terms: list
     if not tokens:
         return []
     return [w for w, _ in Counter(tokens).most_common(top_n)]
+
+
+def extract_cooccurrence_pairs(
+    texts: list[str],
+    top_n: int = 3,
+    exclude_terms: list[str] | None = None,
+) -> list[str]:
+    """同一コメント内で共起する単語ペアの上位 top_n 件を '語A × 語B' 形式で返す"""
+    ex_set = _normalize_exclude_terms(exclude_terms)
+    pair_counts: Counter = Counter()
+    for t in texts:
+        uniq_tokens = sorted(set(_tokenize_japanese_words(str(t), exclude_set=ex_set)))
+        if len(uniq_tokens) >= 2:
+            for a, b in combinations(uniq_tokens[:15], 2):
+                pair_counts[(a, b)] += 1
+    if not pair_counts:
+        return []
+    return [f"{a} × {b}" for (a, b), _ in pair_counts.most_common(top_n)]
 
 
 def _top_keyword_label(texts: list[str], exclude_terms: list[str] | None = None) -> str:
@@ -599,6 +762,7 @@ def recluster_with_constraints(
         out["context_similarity"] = 1.0
         out["cluster_label"] = "クラスター1: 少量トピック"
         out.attrs["embedding_backend"] = "少量データ直接配置"
+        out.attrs["diversity_metrics"] = {"silhouette": None, "max_centroid_sim": None, "n_normal_clusters": 1, "warning": ""}
         return out
 
     ex_set = _normalize_exclude_terms(exclude_terms)
@@ -638,6 +802,7 @@ def recluster_with_constraints(
     out["cluster"] = final_labels
     out = apply_keyword_island_labels(out, exclude_terms=exclude_terms)
     out.attrs["embedding_backend"] = backend_name
+    out.attrs["diversity_metrics"] = _evaluate_cluster_diversity(dense_vecs, final_labels, centroids_norm)
     return out
 
 
@@ -688,6 +853,8 @@ def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
     if len(out) == 0:
         out["posting_style"] = []
         return out
+    if "posting_style" in out.columns and out["posting_style"].notna().all():
+        return out
 
     styles = []
     for _, row in out.iterrows():
@@ -697,12 +864,14 @@ def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
         polarity = str(row.get("polarity", "neutral"))
         has_timestamp = bool(re.search(r"\b\d{1,2}:\d{2}\b", text))
         has_excitement = bool(re.search(r"[!！ww草]+", text))
+        has_real_question = ("?" in text or "？" in text) and length >= 14
+        has_analysis_cue = any(cue in text for cue in ("考察", "理由", "つまり", "構造", "比較", "演出面", "背景", "伏線"))
 
         if has_timestamp:
             styles.append("タイムスタンプ共有型（見どころ案内）")
-        elif replies >= 2 or "?" in text or "？" in text:
+        elif replies >= 2 or has_real_question:
             styles.append("議論・質問型（会話・意見交換）")
-        elif length >= 60:
+        elif length >= 55 or (length >= 30 and has_analysis_cue):
             styles.append("長文考察・感想型（詳細な文脈記述）")
         elif polarity == "both":
             styles.append("両面評価・葛藤型（ポジネガ混在）")
@@ -715,20 +884,3 @@ def classify_posting_styles(df: pd.DataFrame) -> pd.DataFrame:
 
     out["posting_style"] = styles
     return out
-
-def extract_cooccurrence_pairs(
-    texts: list[str],
-    top_n: int = 3,
-    exclude_terms: list[str] | None = None,
-) -> list[str]:
-    """同一コメント内で共起する単語ペアの上位 top_n 件を '語A × 語B' 形式で返す"""
-    ex_set = _normalize_exclude_terms(exclude_terms)
-    pair_counts: Counter = Counter()
-    for t in texts:
-        uniq_tokens = sorted(set(_tokenize_japanese_words(str(t), exclude_set=ex_set)))
-        if len(uniq_tokens) >= 2:
-            for a, b in combinations(uniq_tokens[:15], 2):
-                pair_counts[(a, b)] += 1
-    if not pair_counts:
-        return []
-    return [f"{a} × {b}" for (a, b), _ in pair_counts.most_common(top_n)]
