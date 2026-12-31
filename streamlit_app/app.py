@@ -132,7 +132,7 @@ def _reset_filters_on_new_data() -> None:
     st.session_state["seed_comment_ids"] = []
     st.session_state["seed_by_slot"] = {}
     for k in list(st.session_state.keys()):
-        if k.startswith("ikw_") or k.startswith("seed_slot_editor_"):
+        if k.startswith("ikw_") or k.startswith("seed_slot_editor_") or k.startswith("raw_all_kw_"):
             st.session_state.pop(k, None)
 
 
@@ -366,7 +366,6 @@ def _solve_per_cluster_portfolio(
     use_pulp: bool,
     learning_boost: pd.Series | None = None,
 ) -> dict:
-    """各クラスターから 1件あたり max_chars_per_comment 文字以内で per_cluster_n 件ずつ選出する"""
     if len(work_df) == 0:
         return {"selected": work_df.copy(), "total_tokens": 0, "clusters_covered": 0, "objective": 0.0, "elapsed_ms": 0.0}
 
@@ -483,7 +482,6 @@ def _wrap_full_text_html(text: str, width: int = 34) -> str:
 
 
 def _format_top3_hover_html(sub_df: pd.DataFrame) -> str:
-    """コメント全文を省略せず折り返してホバー表示用HTMLを生成する"""
     if len(sub_df) == 0:
         return "（該当コメントなし）"
     top3 = sub_df.sort_values("like_count", ascending=False).head(3)
@@ -909,6 +907,11 @@ def _clear_island_keywords_and_seeds() -> None:
     st.session_state["seed_comment_ids"] = []
 
 
+def _clear_raw_all_keywords() -> None:
+    for k in ("raw_all_kw_1", "raw_all_kw_2", "raw_all_kw_3"):
+        st.session_state[k] = ""
+
+
 def _sync_intl_preset() -> None:
     preset = st.session_state.get("sb_intl_preset")
     if preset in MULTILINGUAL_PRESETS:
@@ -1243,8 +1246,8 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
             st.session_state["portfolio_pref"] = load_user_portfolio_pref(default_items=2)
         pref = st.session_state["portfolio_pref"]
 
-        pulp_label = "PuLP（最適選出）"
-        ga_label = "GA（多様性探索）"
+        pulp_label = "PuLP＝設定基準に基づく最適な代表コメントを選出"
+        ga_label = "GA＝クラスター間で多様性を重視する探索"
         default_solver_label = pulp_label if pref.get("solver", "PuLP") == "PuLP" else ga_label
 
         cur_solver = st.session_state.get("opt_solver_choice", default_solver_label)
@@ -1308,30 +1311,27 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
             column_config=sel_col_cfg,
         )
 
-        # コンパクトな選出条件設定カード
+        # 分かりやすい説明文を残したコンパクトな設定カード
         with st.container(border=True):
             top_l, top_r = st.columns([3.2, 1.3])
             with top_l:
                 solver_choice = st.radio(
-                    "選出アルゴリズム",
+                    "代表コメントの選出に使うアルゴリズムを選択",
                     [pulp_label, ga_label],
                     index=0 if use_pulp else 1,
-                    horizontal=True,
                     key="opt_solver_choice",
                     on_change=_set_main_panel,
                     args=("pulp",),
-                    help="PuLP＝設定基準に基づく最適な代表コメントを選出 / GA＝クラスター間で多様性を重視する探索",
                 )
             with top_r:
                 st.write("")
                 save_clicked = st.button(
-                    "この設定を記憶",
+                    "この選出バランスを好みに記憶",
                     key="btn_save_portfolio_pref",
                     type="primary",
                     width="stretch",
                     on_click=_set_main_panel,
                     args=("pulp",),
-                    help="現在のアルゴリズム・件数・上限・多様性を次回以降のデフォルトとして保存します。",
                 )
 
             c1, c2, c3 = st.columns(3)
@@ -1339,20 +1339,20 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
                 per_cluster_n = st.slider(
                     "選出件数 / クラスター", 1, 5,
                     cur_per_cluster, key="opt_per_cluster_n", on_change=_set_main_panel, args=("pulp",),
-                    help="各クラスターから表に載せる代表コメント件数です。",
                 )
+                st.caption("上記表に載せる件数です（各クラスターから指定件数ずつ抽出）。")
             with c2:
                 max_chars = st.slider(
                     "1件あたり文字数上限", 40, 200, cur_max_chars,
                     step=20, key="opt_max_chars", on_change=_set_main_panel, args=("pulp",),
-                    help="各代表コメント1件あたりの文字数上限です。",
                 )
+                st.caption("各代表コメント1件あたりの文字数上限です。")
             with c3:
                 div_level = st.slider(
                     "話題の多様性重視度", 1, 5, cur_div_level,
                     step=1, key="opt_div_level", on_change=_set_main_panel, args=("pulp",),
-                    help="高いほど複数クラスターへ分散して選出します（5段階）。",
                 )
+                st.caption("高いほど複数クラスターへ分散して選出します（5段階）。")
 
             if save_clicked:
                 new_pref = {
@@ -1362,7 +1362,7 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
                 }
                 st.session_state["portfolio_pref"] = new_pref
                 save_user_portfolio_pref(new_pref)
-                st.success("選出バランスをデフォルト設定として保存しました。")
+                st.success("選出バランスを次回以降のデフォルト設定として記憶・保存しました。")
                 st.rerun()
 
             if pref["saved_count"] > 0:
@@ -1500,30 +1500,18 @@ def _render_semantic_query_bar_block(
     gemini_key: str,
     bar_color: str,
 ) -> None:
-    qc1, qc2 = st.columns([3.4, 1.6])
-    with qc1:
-        q_text = st.text_input(
-            "このテキストにそったコメントを優先表示",
-            placeholder=placeholder,
-            key=f"sem_q_{section_key}",
-            on_change=_set_main_panel,
-            args=("discover",),
-        )
-    with qc2:
-        strictness = st.radio(
-            "一致の厳しさ",
-            ["緩め", "標準", "厳しめ"],
-            index=1,
-            horizontal=True,
-            key=f"sem_strict_{section_key}",
-            on_change=_set_main_panel,
-            args=("discover",),
-        )
+    q_text = st.text_input(
+        "このテキストにそったコメントを優先表示",
+        placeholder=placeholder,
+        key=f"sem_q_{section_key}",
+        on_change=_set_main_panel,
+        args=("discover",),
+    )
 
     if not q_text.strip():
         return
 
-    matched_s, scores_s, backend = _cached_semantic_match(styled_df, q_text.strip(), strictness, gemini_key)
+    matched_s, scores_s, backend = _cached_semantic_match(styled_df, q_text.strip(), "標準", gemini_key)
     work = styled_df.copy()
     work["_sem_score"] = scores_s
     hit_df = work[matched_s].copy()
@@ -1548,13 +1536,13 @@ def _render_semantic_query_bar_block(
         x="cluster_label",
         y="該当コメント数",
         custom_data=["top3_html"],
-        title=f"「{q_text.strip()}」に沿うコメント数（計 {len(hit_df):,} 件 / 厳しさ: {strictness}）",
+        title=f"「{q_text.strip()}」に沿うコメント数（計 {len(hit_df):,} 件）",
         color_discrete_sequence=[bar_color],
     )
     fig_q.update_traces(
         hovertemplate="<b>%{x}</b><br>該当件数: %{y}件<br><br><b>いいね上位3件:</b><br>%{customdata[0]}<extra></extra>"
     )
-    fig_q.update_layout(xaxis_title="クラスターラベル", yaxis_title="該当コメント数", height=320)
+    fig_q.update_layout(xaxis_title="クラスターラベル", yaxis_title="該当コメント数", height=320, hoverlabel=dict(align="left"))
     st.plotly_chart(fig_q, width="stretch")
 
     if top3_by_cluster:
@@ -1566,7 +1554,7 @@ def _render_semantic_query_bar_block(
                         f"- **{rank_i}位**（いいね {int(r.get('like_count', 0))} / 類似度 {float(r.get('_sem_score', 0.0)):.3f}）：{str(r.get('text', ''))}"
                     )
     else:
-        st.caption(f"条件に一致するコメントが 0 件でした（「一致の厳しさ」を『緩め』に変更すると見つかりやすくなります / 判定方式: {backend}）。")
+        st.caption(f"条件に一致するコメントが 0 件でした（別の表現に変えて試してください / 判定方式: {backend}）。")
 
 
 def render_style_and_flow_section(df: pd.DataFrame, exclude_terms: list[str] | None = None) -> None:
@@ -1787,7 +1775,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     dt_series, _ = extract_datetime_series(df)
     has_dates = dt_series is not None and dt_series.notna().sum() >= 2
 
-    # 全体クラスター分析枠（スライダー → 個別単語＆基準コメント折りたたみ → 最下部に再クラスタリング実行ボタン）
     with st.container(border=True):
         st.markdown("#### 分析条件・クラスター形成を決める")
 
@@ -1829,7 +1816,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         else:
             st.caption("投稿期間フィルタ：現在の蓄積データには投稿日時列がないため無効です（API直接取得・日時付きXファイル・サンプルで有効化）。")
 
-        # 現在の確定パラメータでクラスタリングを実行
         base_for_filter = df.copy()
         applied_dr = cp.get("date_range")
         if has_dates and dt_series is not None and isinstance(applied_dr, (list, tuple)) and len(applied_dr) == 2:
@@ -1873,7 +1859,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
             working_df = cached_df.copy()
         st.session_state["last_embedding_backend"] = backend_name
 
-        # 各クラスターごとの個別単語絞り込み ＋ 直下に基準コメント選定（開きたたみ）
         st.divider()
         ik_hdr_l, ik_hdr_r = st.columns([3.5, 1.5])
         with ik_hdr_l:
@@ -1915,11 +1900,9 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
             per_cluster_kws[int(cid)] = kw_list
             per_island_dfs.append(filter_comments_three_slots(sub_island, 0, 0, kw_list, mode_str))
 
-            # 通常クラスターに対して、単語入力下のスペースに開きたたみ形式で基準コメント選定を配置
             if int(cid) != -1:
                 other_chosen = {v for k, v in updated_seed_by_slot.items() if k != idx_i}
                 cur_slot_seed = updated_seed_by_slot.get(idx_i, "")
-                # 読み込んだ全コメントから（単語入力がある場合はその条件を満たすコメントのみ）他クラスターと重複しない候補を表示
                 cand_pool = filter_comments_three_slots(all_df_sorted, 0, 0, kw_list, mode_str)
                 cand_pool = cand_pool[~cand_pool["comment_id"].astype(str).isin(other_chosen)].copy()
 
@@ -1959,7 +1942,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                         if len(checked_ids) == 0:
                             updated_seed_by_slot.pop(idx_i, None)
                         else:
-                            # 新たにチェックされたものがあればそちらを優先し1件に確定
                             newly = [c for c in checked_ids if c != cur_slot_seed]
                             updated_seed_by_slot[idx_i] = newly[0] if newly else checked_ids[0]
 
@@ -1968,7 +1950,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         if per_island_dfs:
             working_df = pd.concat(per_island_dfs, ignore_index=True)
 
-        # 最下部に「この分析条件で再クラスタリングを実行」ボタンを配置
         st.divider()
         if st.button("この分析条件で再クラスタリングを実行", type="primary", width="stretch", key="btn_recluster_bottom"):
             ordered_seed_ids = [
@@ -2017,176 +1998,231 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     has_active_boost = bool(apply_learning and len(active_cids) > 0 and float(comment_boost.max() if len(comment_boost) else 0.0) > 0.0)
 
     _, _, summary_map = get_active_summary_model_and_map(working_df)
-    st.subheader("上位エンゲージメントコメント (行クリックで返信上位3件)")
 
-    ranked_base = working_df.copy()
-    ranked_base["learning_boost"] = comment_boost.values if len(comment_boost) == len(ranked_base) else 0.0
-    n_cls = max(1, int(ranked_base["cluster"].nunique()))
-    ranked = select_top_comments_balanced(ranked_base, top_n=max(18, n_cls * 3), min_per_cluster=3)
-    if has_active_boost and len(ranked) > 0:
-        ranked["_sort_key"] = np.log1p(ranked["like_count"].astype(float)) + ranked["learning_boost"].astype(float) * 3.0
-        ranked = ranked.sort_values("_sort_key", ascending=False).reset_index(drop=True)
-    else:
-        ranked = _sort_df_cluster_order(ranked)
-
-    ranked_view = ranked.copy()
-    ranked_view["ai_summary"] = [summary_map.get(str(lbl), "-") for lbl in ranked_view["cluster_label"].astype(str)]
-
-    base_cols = ["cluster_label", "text", "ai_summary", "like_count", "reply_count", "pos_neg_ratio"]
-    if show_yt_meta:
-        for mcol in ("source_title", "channel_title", "video_url"):
-            if mcol in ranked_view.columns:
-                base_cols.append(mcol)
-    display_cols = [c for c in base_cols if c in ranked_view.columns]
-    rename_map = {
-        "cluster_label": "クラスターラベル",
-        "text": "コメント本文",
-        "ai_summary": "クラスター内容のAI要約モデル",
-        "like_count": "いいね数",
-        "reply_count": "返信数",
-        "pos_neg_ratio": "ポジネガ比率 (各0〜1)",
-        "source_title": "元動画タイトル",
-        "channel_title": "チャンネル名",
-        "video_url": "動画URL",
-    }
-    table_event = st.dataframe(
-        ranked_view[display_cols].rename(columns=rename_map),
-        width="stretch", height=340, hide_index=True, on_select="rerun", selection_mode="single-row", key="top_comments_table",
-        column_config={
-            "クラスターラベル": st.column_config.TextColumn(width="small"),
-            "コメント本文": st.column_config.TextColumn(width="medium"),
-            "クラスター内容のAI要約モデル": st.column_config.TextColumn(width="medium"),
-            "いいね数": st.column_config.NumberColumn(width="small"),
-            "返信数": st.column_config.NumberColumn(width="small"),
-            "ポジネガ比率 (各0〜1)": st.column_config.TextColumn(width="small"),
-            "元動画タイトル": st.column_config.TextColumn(width="medium"),
-            "チャンネル名": st.column_config.TextColumn(width="small"),
-            "動画URL": st.column_config.LinkColumn("動画URL", display_text="動画を開く", width="small"),
-        },
-    )
-
-    selected_rows = table_event.selection.rows if hasattr(table_event, "selection") and table_event.selection else []
-    if selected_rows:
-        sel_idx = selected_rows[0]
-        if 0 <= sel_idx < len(ranked):
-            sel_row = ranked.iloc[sel_idx]
-            replies = parse_top_replies(sel_row.get("top_replies"), max_n=3)
-            with st.container(border=True):
-                st.markdown(f"**選択中のコメント（いいね {int(sel_row['like_count'])} / `{sel_row['cluster_label']}`）**")
-                st.write(str(sel_row["text"]))
-                if show_yt_meta:
-                    cite_md = _format_video_citation_md(sel_row)
-                    if cite_md:
-                        st.markdown(f"**引用元動画:** {cite_md}")
-                if replies:
-                    st.markdown(f"**返信上位 {len(replies)} 件:**")
-                    for idx_r, rep in enumerate(replies, start=1):
-                        st.markdown(f"- **{idx_r}位** (いいね{int(rep.get('like_count', 0))}) {rep.get('text', '')}")
-                else:
-                    st.caption("このコメントには返信データがありません。")
-
-    map_mode = st.radio(
-        "メイングラフの表示切替",
-        [
-            "話題の近さマップ (文意が近いほど近くに点同士が配置)",
-            "反応マップ (縦軸：いいね数 × 横軸：返信数)",
-        ],
-        horizontal=True,
-        key="scatter_axis_mode",
-    )
-
-    plot_df, color_map, legend_order = _build_island_color_map_with_counts(working_df)
-    plot_df["いいね数"] = plot_df["like_count"]
-    plot_df["返信数"] = plot_df["reply_count"]
-    plot_df["ポジネガ比率"] = plot_df["pos_neg_ratio"]
-    plot_df["本文"] = plot_df["text"].apply(_wrap_hover_text)
-
-    extra_hover: dict[str, bool] = {}
-    if show_yt_meta:
-        if "source_title" in plot_df.columns:
-            plot_df["元動画"] = plot_df["source_title"].fillna("").astype(str).apply(lambda s: _wrap_hover_text(s, width=28, max_len=70))
-            extra_hover["元動画"] = True
-        if "channel_title" in plot_df.columns:
-            plot_df["チャンネル名"] = plot_df["channel_title"].fillna("").astype(str)
-            extra_hover["チャンネル名"] = True
-        if "video_url" in plot_df.columns:
-            plot_df["動画URL"] = plot_df["video_url"].fillna("").astype(str)
-            extra_hover["動画URL"] = True
-
-    if map_mode.startswith("話題"):
-        ax_col_y, ax_col_x = st.columns(2)
-        with ax_col_y:
-            axis_y_kw = st.text_input(
-                "縦軸（上側）に近づける単語・文意",
-                placeholder="例: 感動・神演出（強い性質ほど左上へ集中）",
-                key="scatter_axis_y_kw",
-            )
-        with ax_col_x:
-            axis_x_kw = st.text_input(
-                "横軸（右側）に近づける単語・文意",
-                placeholder="例: 課金・改善要望（強い性質ほど右下へ集中）",
-                key="scatter_axis_x_kw",
-            )
-
-        if not (axis_x_kw.strip() and axis_y_kw.strip()):
-            st.info("縦軸と横軸の両方に単語・文意を入力すると、それぞれの性質を帯びたコメントが左上・右下に分布するマップが表示されます。")
+    # 1) 上位エンゲージメントコメント（開きたたみタブ形式）
+    with st.expander("上位エンゲージメントコメント (行クリックで返信上位3件)", expanded=False):
+        ranked_base = working_df.copy()
+        ranked_base["learning_boost"] = comment_boost.values if len(comment_boost) == len(ranked_base) else 0.0
+        n_cls = max(1, int(ranked_base["cluster"].nunique()))
+        ranked = select_top_comments_balanced(ranked_base, top_n=max(18, n_cls * 3), min_per_cluster=3)
+        if has_active_boost and len(ranked) > 0:
+            ranked["_sort_key"] = np.log1p(ranked["like_count"].astype(float)) + ranked["learning_boost"].astype(float) * 3.0
+            ranked = ranked.sort_values("_sort_key", ascending=False).reset_index(drop=True)
         else:
-            axis_res = _cached_axis_scores(plot_df, axis_x_kw.strip(), axis_y_kw.strip(), gemini_key)
-            if axis_res is not None:
-                x_vals, y_vals, _ = axis_res
-                plot_df["_plot_x"] = x_vals
-                plot_df["_plot_y"] = y_vals
-                x_label = f"横軸（右ほど「{axis_x_kw.strip()}」の性質が強い → 右下に集中）"
-                y_label = f"縦軸（上ほど「{axis_y_kw.strip()}」の性質が強い → 左上に集中）"
-                hover_cfg = {
-                    "_plot_x": False, "_plot_y": False, "island_legend": False,
-                    "いいね数": True, "返信数": True, "ポジネガ比率": True, "本文": True, **extra_hover,
-                }
-                fig = px.scatter(
-                    plot_df, x="_plot_x", y="_plot_y", color="island_legend", color_discrete_map=color_map,
-                    category_orders={"island_legend": legend_order},
-                    hover_data=hover_cfg,
-                    title="コメントのクラスター分布（話題の近さマップ）", height=500,
-                )
-                fig.update_layout(
-                    xaxis_title=x_label,
-                    yaxis_title=y_label,
-                    legend_title_text="クラスター（件数）",
-                    margin=dict(l=95, r=20, t=55, b=65),
-                )
-                fig.update_traces(marker=dict(size=10, line=dict(width=1, color="white"), opacity=0.88))
-                st.plotly_chart(fig, width="stretch")
-    else:
-        hover_cfg = {
-            "reply_count": False, "like_count": False, "island_legend": False,
-            "いいね数": True, "返信数": True, "ポジネガ比率": True, "本文": True, **extra_hover,
+            ranked = _sort_df_cluster_order(ranked)
+
+        ranked_view = ranked.copy()
+        ranked_view["ai_summary"] = [summary_map.get(str(lbl), "-") for lbl in ranked_view["cluster_label"].astype(str)]
+
+        base_cols = ["cluster_label", "text", "ai_summary", "like_count", "reply_count", "pos_neg_ratio"]
+        if show_yt_meta:
+            for mcol in ("source_title", "channel_title", "video_url"):
+                if mcol in ranked_view.columns:
+                    base_cols.append(mcol)
+        display_cols = [c for c in base_cols if c in ranked_view.columns]
+        rename_map = {
+            "cluster_label": "クラスターラベル",
+            "text": "コメント本文",
+            "ai_summary": "クラスター内容のAI要約モデル",
+            "like_count": "いいね数",
+            "reply_count": "返信数",
+            "pos_neg_ratio": "ポジネガ比率 (各0〜1)",
+            "source_title": "元動画タイトル",
+            "channel_title": "チャンネル名",
+            "video_url": "動画URL",
         }
-        fig = px.scatter(
-            plot_df, x="reply_count", y="like_count", color="island_legend", color_discrete_map=color_map,
-            category_orders={"island_legend": legend_order},
-            hover_data=hover_cfg,
-            title="反応マップ（縦軸：いいね数 × 横軸：返信数）", height=480,
+        table_event = st.dataframe(
+            ranked_view[display_cols].rename(columns=rename_map),
+            width="stretch", height=340, hide_index=True, on_select="rerun", selection_mode="single-row", key="top_comments_table",
+            column_config={
+                "クラスターラベル": st.column_config.TextColumn(width="small"),
+                "コメント本文": st.column_config.TextColumn(width="medium"),
+                "クラスター内容のAI要約モデル": st.column_config.TextColumn(width="medium"),
+                "いいね数": st.column_config.NumberColumn(width="small"),
+                "返信数": st.column_config.NumberColumn(width="small"),
+                "ポジネガ比率 (各0〜1)": st.column_config.TextColumn(width="small"),
+                "元動画タイトル": st.column_config.TextColumn(width="medium"),
+                "チャンネル名": st.column_config.TextColumn(width="small"),
+                "動画URL": st.column_config.LinkColumn("動画URL", display_text="動画を開く", width="small"),
+            },
         )
-        fig.update_layout(xaxis_title="返信数", yaxis_title="いいね数", legend_title_text="クラスター（件数）")
-        fig.update_traces(marker=dict(size=10, line=dict(width=1, color="white"), opacity=0.88))
-        st.plotly_chart(fig, width="stretch")
 
-        if int(working_df["reply_count"].max()) == 0:
-            st.caption("補足：現在の蓄積データは返信数がすべて 0 件のため、横軸 0 の位置に縦並びで表示されています（API直接取得やサンプルで横方向にも広がります）。")
+        selected_rows = table_event.selection.rows if hasattr(table_event, "selection") and table_event.selection else []
+        if selected_rows:
+            sel_idx = selected_rows[0]
+            if 0 <= sel_idx < len(ranked):
+                sel_row = ranked.iloc[sel_idx]
+                replies = parse_top_replies(sel_row.get("top_replies"), max_n=3)
+                with st.container(border=True):
+                    st.markdown(f"**選択中のコメント（いいね {int(sel_row['like_count'])} / `{sel_row['cluster_label']}`）**")
+                    st.write(str(sel_row["text"]))
+                    if show_yt_meta:
+                        cite_md = _format_video_citation_md(sel_row)
+                        if cite_md:
+                            st.markdown(f"**引用元動画:** {cite_md}")
+                    if replies:
+                        st.markdown(f"**返信上位 {len(replies)} 件:**")
+                        for idx_r, rep in enumerate(replies, start=1):
+                            st.markdown(f"- **{idx_r}位** (いいね{int(rep.get('like_count', 0))}) {rep.get('text', '')}")
+                    else:
+                        st.caption("このコメントには返信データがありません。")
 
-    st.markdown("**クラスター別 コメント数・感情構成サマリー**")
-    summary_tbl = _build_cluster_summary_table(working_df)
-    st.dataframe(
-        summary_tbl, width="stretch", hide_index=True,
-        column_config={
-            "クラスターラベル": st.column_config.TextColumn(width="medium"),
-            "表示コメント数": st.column_config.TextColumn(width="small"),
-            "ポジティブコメントのみ": st.column_config.TextColumn(width="small"),
-            "ネガティブコメントのみ": st.column_config.TextColumn(width="small"),
-            "両方（混在）": st.column_config.TextColumn(width="small"),
-            "いずれでもない": st.column_config.TextColumn(width="small"),
-        },
-    )
+    # 2) メイングラフの表示切替（開きたたみタブ形式）
+    with st.expander("メイングラフの表示切替", expanded=False):
+        map_mode = st.radio(
+            "グラフ種別を選択",
+            [
+                "話題の近さマップ (文意が近いほど近くに点同士が配置)",
+                "反応マップ (縦軸：いいね数 × 横軸：返信数)",
+            ],
+            horizontal=True,
+            key="scatter_axis_mode",
+        )
+
+        plot_df, color_map, legend_order = _build_island_color_map_with_counts(working_df)
+        plot_df["いいね数"] = plot_df["like_count"]
+        plot_df["返信数"] = plot_df["reply_count"]
+        plot_df["ポジネガ比率"] = plot_df["pos_neg_ratio"]
+        plot_df["本文"] = plot_df["text"].apply(_wrap_hover_text)
+
+        extra_hover: dict[str, bool] = {}
+        if show_yt_meta:
+            if "source_title" in plot_df.columns:
+                plot_df["元動画"] = plot_df["source_title"].fillna("").astype(str).apply(lambda s: _wrap_hover_text(s, width=28, max_len=70))
+                extra_hover["元動画"] = True
+            if "channel_title" in plot_df.columns:
+                plot_df["チャンネル名"] = plot_df["channel_title"].fillna("").astype(str)
+                extra_hover["チャンネル名"] = True
+            if "video_url" in plot_df.columns:
+                plot_df["動画URL"] = plot_df["video_url"].fillna("").astype(str)
+                extra_hover["動画URL"] = True
+
+        if map_mode.startswith("話題"):
+            ax_col_y, ax_col_x = st.columns(2)
+            with ax_col_y:
+                axis_y_kw = st.text_input(
+                    "縦軸（上側）に近づける単語・文意",
+                    placeholder="例: 感動・神演出（強い性質ほど左上へ集中）",
+                    key="scatter_axis_y_kw",
+                )
+            with ax_col_x:
+                axis_x_kw = st.text_input(
+                    "横軸（右側）に近づける単語・文意",
+                    placeholder="例: 課金・改善要望（強い性質ほど右下へ集中）",
+                    key="scatter_axis_x_kw",
+                )
+
+            if not (axis_x_kw.strip() and axis_y_kw.strip()):
+                st.info("縦軸と横軸の両方に単語・文意を入力すると、それぞれの性質を帯びたコメントが左上・右下に分布するマップが表示されます。")
+            else:
+                axis_res = _cached_axis_scores(plot_df, axis_x_kw.strip(), axis_y_kw.strip(), gemini_key)
+                if axis_res is not None:
+                    x_vals, y_vals, _ = axis_res
+                    plot_df["_plot_x"] = x_vals
+                    plot_df["_plot_y"] = y_vals
+                    x_label = f"横軸（右ほど「{axis_x_kw.strip()}」の性質が強い → 右下に集中）"
+                    y_label = f"縦軸（上ほど「{axis_y_kw.strip()}」の性質が強い → 左上に集中）"
+                    hover_cfg = {
+                        "_plot_x": False, "_plot_y": False, "island_legend": False,
+                        "いいね数": True, "返信数": True, "ポジネガ比率": True, "本文": True, **extra_hover,
+                    }
+                    fig = px.scatter(
+                        plot_df, x="_plot_x", y="_plot_y", color="island_legend", color_discrete_map=color_map,
+                        category_orders={"island_legend": legend_order},
+                        hover_data=hover_cfg,
+                        title="コメントのクラスター分布（話題の近さマップ）", height=500,
+                    )
+                    fig.update_layout(
+                        xaxis_title=x_label,
+                        yaxis_title=y_label,
+                        legend_title_text="クラスター（件数）",
+                        margin=dict(l=95, r=20, t=55, b=65),
+                    )
+                    fig.update_traces(marker=dict(size=10, line=dict(width=1, color="white"), opacity=0.88))
+                    st.plotly_chart(fig, width="stretch")
+        else:
+            hover_cfg = {
+                "reply_count": False, "like_count": False, "island_legend": False,
+                "いいね数": True, "返信数": True, "ポジネガ比率": True, "本文": True, **extra_hover,
+            }
+            fig = px.scatter(
+                plot_df, x="reply_count", y="like_count", color="island_legend", color_discrete_map=color_map,
+                category_orders={"island_legend": legend_order},
+                hover_data=hover_cfg,
+                title="反応マップ（縦軸：いいね数 × 横軸：返信数）", height=480,
+            )
+            fig.update_layout(xaxis_title="返信数", yaxis_title="いいね数", legend_title_text="クラスター（件数）")
+            fig.update_traces(marker=dict(size=10, line=dict(width=1, color="white"), opacity=0.88))
+            st.plotly_chart(fig, width="stretch")
+
+            if int(working_df["reply_count"].max()) == 0:
+                st.caption("補足：現在の蓄積データは返信数がすべて 0 件のため、横軸 0 の位置に縦並びで表示されています（API直接取得やサンプルで横方向にも広がります）。")
+
+    # 3) クラスター別 コメント数・感情構成サマリー（開きたたみタブ形式）
+    with st.expander("クラスター別 コメント数・感情構成サマリー", expanded=False):
+        summary_tbl = _build_cluster_summary_table(working_df)
+        st.dataframe(
+            summary_tbl, width="stretch", hide_index=True,
+            column_config={
+                "クラスターラベル": st.column_config.TextColumn(width="medium"),
+                "表示コメント数": st.column_config.TextColumn(width="small"),
+                "ポジティブコメントのみ": st.column_config.TextColumn(width="small"),
+                "ネガティブコメントのみ": st.column_config.TextColumn(width="small"),
+                "両方（混在）": st.column_config.TextColumn(width="small"),
+                "いずれでもない": st.column_config.TextColumn(width="small"),
+            },
+        )
+
+    # 4) 全コメント一覧（分析条件を全無視して読み込み表示・単語3枠絞り込み付き）
+    with st.expander(f"全コメント一覧（条件無視・読み込み全 {len(df):,} 件 / 単語絞り込み）", expanded=False):
+        rk1, rk2, rk3, rk4, rk5 = st.columns([1.3, 1.3, 1.3, 1.3, 0.9])
+        with rk1:
+            raw_kw1 = st.text_input("単語絞り込み 1", placeholder="例1: 演出", key="raw_all_kw_1")
+        with rk2:
+            raw_kw2 = st.text_input("単語絞り込み 2", placeholder="例2: 声優", key="raw_all_kw_2")
+        with rk3:
+            raw_kw3 = st.text_input("単語絞り込み 3", placeholder="例3: ライブ", key="raw_all_kw_3")
+        with rk4:
+            raw_mode = st.radio("条件", ["全て含む", "いずれか含む"], horizontal=True, key="raw_all_kw_mode")
+        with rk5:
+            st.write("")
+            st.button("消去", key="btn_clear_raw_all_kw", width="stretch", on_click=_clear_raw_all_keywords)
+
+        raw_mode_str = "AND" if raw_mode == "全て含む" else "OR"
+        raw_filtered = filter_comments_three_slots(df, 0, 0, [raw_kw1, raw_kw2, raw_kw3], raw_mode_str)
+        raw_filtered = raw_filtered.sort_values("like_count", ascending=False).reset_index(drop=True)
+        st.caption(f"表示中: {len(raw_filtered):,} / 全 {len(df):,} 件（いいね数・返信数・期間・クラスター条件を無視した全件表示）")
+
+        raw_cols = ["text", "like_count", "reply_count", "pos_neg_ratio"]
+        if _has_youtube_source(raw_filtered):
+            for mcol in ("source_title", "channel_title", "video_url"):
+                if mcol in raw_filtered.columns:
+                    raw_cols.append(mcol)
+        raw_cols = [c for c in raw_cols if c in raw_filtered.columns]
+        raw_rename = {
+            "text": "コメント本文",
+            "like_count": "いいね数",
+            "reply_count": "返信数",
+            "pos_neg_ratio": "ポジネガ比率 (各0〜1)",
+            "source_title": "元動画タイトル",
+            "channel_title": "チャンネル名",
+            "video_url": "動画URL",
+        }
+        st.dataframe(
+            raw_filtered[raw_cols].rename(columns=raw_rename),
+            width="stretch",
+            height=360,
+            hide_index=True,
+            column_config={
+                "コメント本文": st.column_config.TextColumn(width="large"),
+                "いいね数": st.column_config.NumberColumn(width="small"),
+                "返信数": st.column_config.NumberColumn(width="small"),
+                "ポジネガ比率 (各0〜1)": st.column_config.TextColumn(width="small"),
+                "元動画タイトル": st.column_config.TextColumn(width="medium"),
+                "チャンネル名": st.column_config.TextColumn(width="small"),
+                "動画URL": st.column_config.LinkColumn("動画URL", display_text="動画を開く", width="small"),
+            },
+        )
 
     st.divider()
     st.markdown("#### サブ：分析や集計の補足機能")

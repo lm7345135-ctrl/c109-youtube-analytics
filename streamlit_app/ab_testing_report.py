@@ -472,7 +472,7 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
 
 
 def render_ab_inline_section(df: pd.DataFrame) -> None:
-    """パネル1：AI要約モデルの選考（コンパクト＆視認性重視レイアウト）"""
+    """パネル1：AI要約モデルの選考（コンパクト構成＋分かりやすい統計解説付き）"""
     _init_ab_state()
     service_url = st.session_state.get("cloud_run_url", "")
     id_token = st.session_state.get("cloud_run_token", "")
@@ -481,7 +481,6 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
     pairs = build_dynamic_blind_pairs(df)
     topic_names = [p["topic"] for p in pairs]
 
-    # 上段コントロールを1行に集約
     ctrl1, ctrl2, ctrl3 = st.columns([2.6, 1.8, 1.0])
     with ctrl1:
         default_idx = st.session_state["ab_pair_idx"] % len(pairs)
@@ -549,34 +548,33 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
     if st.session_state.get("ab_last_msg") and st.session_state["ab_logs"]:
         st.success(st.session_state["ab_last_msg"])
 
-    # 統計サマリーを1枚のカード（判定バナー ＋ 4列メトリック）へ集約
     stats = compute_ab_statistics(st.session_state["ab_logs"])
     with st.container(border=True):
         st.markdown(f"**判定: {stats['verdict_ja']}** — {stats['action_guide']}")
-        m1, m2, m3, m4 = st.columns(4)
+
+        m1, m2 = st.columns(2)
         with m1:
-            st.metric("QLoRA 採用", f"{stats['qlora_wins']} 回")
+            st.metric("QLoRA 採用回数", f"{stats['qlora_wins']} 回")
         with m2:
-            st.metric("Gemini 採用", f"{stats['gemini_wins']} 回")
-        with m3:
+            st.metric("Gemini 採用回数", f"{stats['gemini_wins']} 回")
+
+        s1, s2 = st.columns(2)
+        with s1:
             st.metric(
                 "ベイズ勝率 (Q vs G)",
-                f"{stats['prob_qlora_better']}% / {stats['prob_gemini_better']}%",
-                help="ベータ分布サンプリングにより、どちらのモデルがより好まれやすいかを確率で算出しています。",
+                f"QLoRA {stats['prob_qlora_better']}% vs Gemini {stats['prob_gemini_better']}%",
             )
-        with m4:
+            st.caption(
+                "直感的な見方：今の投票結果から『本当に優れている確率』をベータ分布で算出しています。数値が大きいモデルほど継続的に好まれる可能性が高いです。"
+            )
+        with s2:
             if stats["small_sample_warning"]:
-                st.metric(
-                    "二項検定 p 値",
-                    f"p = {stats['binom_p_value']}",
-                    help="投票数が少ないため正確な二項検定を使用しています。p < 0.05 で統計的な有意差あり（GO判定）となります。",
-                )
+                st.metric("二項検定 p 値（少標本用）", f"p = {stats['binom_p_value']}")
             else:
-                st.metric(
-                    "カイ二乗検定 p 値",
-                    f"p = {stats['chi2_p_value']}",
-                    help="10回以上の投票に基づくカイ二乗検定の結果です。p < 0.05 で統計的な有意差ありとなります。",
-                )
+                st.metric("カイ二乗検定 p 値", f"p = {stats['chi2_p_value']}")
+            st.caption(
+                "直感的な見方：『たまたま偶然に差がついただけ』の確率です。0.05 未満なら偶然ではなく統計的に意味のある差（GOサイン）と判断できます。"
+            )
 
 
 def render_ab_report_tab(df: pd.DataFrame) -> None:
