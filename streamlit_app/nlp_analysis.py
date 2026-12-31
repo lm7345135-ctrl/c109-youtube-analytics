@@ -227,6 +227,106 @@ def _build_dense_semantic_vectors(
     return np.asarray(dense, dtype=np.float32), "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)"
 
 
+def compute_axis_semantic_scores(
+    df: pd.DataFrame,
+    x_query: str = "",
+    y_query: str = "",
+    gemini_api_key: str | None = None,
+) -> tuple[np.ndarray, np.ndarray, str] | None:
+    """縦軸上部・横軸右部の入力語との意味類似度（Gemini Embedding 優先）で2次元座標を計算する"""
+    xq = str(x_query or "").strip()
+    yq = str(y_query or "").strip()
+    if len(df) == 0 or (not xq and not yq):
+        return None
+
+    texts = [_clean_text_for_nlp(t) for t in df["text"].astype(str).tolist()]
+    n = len(texts)
+    extra_queries: list[str] = []
+    x_idx = -1
+    y_idx = -1
+    if xq:
+        x_idx = n + len(extra_queries)
+        extra_queries.append(_clean_text_for_nlp(xq) or xq)
+    if yq:
+        y_idx = n + len(extra_queries)
+        extra_queries.append(_clean_text_for_nlp(yq) or yq)
+
+    all_vecs, backend = _build_dense_semantic_vectors(
+        texts + extra_queries,
+        exclude_set=set(),
+        n_clusters=2,
+        gemini_api_key=gemini_api_key,
+    )
+    doc_vecs = all_vecs[:n]
+    raw_low = df["text"].astype(str).str.lower().tolist()
+
+    def _sim_for_query(q_str: str, q_pos: int) -> np.ndarray:
+        q_vec = all_vecs[q_pos : q_pos + 1]
+        sims = cosine_similarity(doc_vecs, q_vec).ravel()
+        sims = np.clip(sims, 0.0, 1.0)
+        q_terms = [t for t in q_str.replace(" ", " ").lower().split() if len(t) >= 1]
+        if q_terms:
+            bonus = np.array(
+                [0.18 if any(term in txt for term in q_terms) else 0.0 for txt in raw_low],
+                dtype=float,
+            )
+            sims = np.clip(sims + bonus, 0.0, 1.0)
+        return np.round(sims, 4)
+
+    x_vals = _sim_for_query(xq, x_idx) if x_idx >= 0 else df["umap_x"].to_numpy(dtype=float)
+    y_vals = _sim_for_query(yq, y_idx) if y_idx >= 0 else df["umap_y"].to_numpy(dtype=float)
+    return x_vals, y_vals, backend
+
+
+def score_semantic_query_match(
+    df: pd.DataFrame,
+    query: str,
+    strictness: str = "標準",
+    gemini_api_key: str | None = None,
+) -> tuple[pd.Series, pd.Series, str]:
+    """入力された文意・要求に近いコメントをコサイン類似度で判定する（緩め/標準/厳しめ対応）"""
+    q = str(query or "").strip()
+    if len(df) == 0 or not q:
+        return (
+            pd.Series(False, index=df.index),
+            pd.Series(0.0, index=df.index),
+            "",
+        )
+
+    texts = [_clean_text_for_nlp(t) for t in df["text"].astype(str).tolist()]
+    n = len(texts)
+    q_clean = _clean_text_for_nlp(q) or q
+    all_vecs, backend = _build_dense_semantic_vectors(
+        texts + [q_clean],
+        exclude_set=set(),
+        n_clusters=2,
+        gemini_api_key=gemini_api_key,
+    )
+    doc_vecs = all_vecs[:n]
+    q_vec = all_vecs[n : n + 1]
+    sims = np.clip(cosine_similarity(doc_vecs, q_vec).ravel(), 0.0, 1.0)
+
+    q_terms = [t for t in q.replace(" ", " ").lower().split() if len(t) >= 1]
+    raw_low = df["text"].astype(str).str.lower().tolist()
+    if q_terms:
+        lex_hits = np.array(
+            [sum(1 for term in q_terms if term in txt) / len(q_terms) for txt in raw_low],
+            dtype=float,
+        )
+        sims = np.clip(sims + lex_hits * 0.28, 0.0, 1.0)
+
+    is_gemini = "Gemini" in backend
+    if is_gemini:
+        thresh_map = {"緩め": 0.48, "標準": 0.58, "厳しめ": 0.68}
+    else:
+        thresh_map = {"緩め": 0.14, "標準": 0.24, "厳しめ": 0.36}
+    threshold = float(thresh_map.get(strictness, thresh_map["標準"]))
+
+    scores_s = pd.Series(np.round(sims, 4), index=df.index)
+    matched_s = scores_s >= threshold
+    return matched_s, scores_s, backend
+
+
 def _evaluate_cluster_diversity(
     dense_vecs: np.ndarray,
     labels: np.ndarray,
@@ -245,7 +345,7 @@ def _evaluate_cluster_diversity(
             sil = None
 
     max_c_sim: float | None = None
-    if len(unique_normal) >= 2:
+    if len(unique_normal) >= 2 and centroids_norm.shape[0] > max(unique_normal):
         try:
             sub_centroids = centroids_norm[unique_normal]
             sim_mat = cosine_similarity(sub_centroids)
@@ -747,7 +847,13 @@ def recluster_with_constraints(
     min_similarity: float = 0.05,
     exclude_terms: list[str] | None = None,
     gemini_api_key: str | None = None,
+    seed_comment_ids: list[str] | None = None,
 ) -> pd.DataFrame:
+    """
+    コメントをクラスタリングする。
+    seed_comment_ids が指定された場合は、選択されたコメント群を各クラスターの中心として
+    全コメントを重複なく最も類似度が高い1つのクラスターへ排他割り当てする。
+    """
     out = df.copy().reset_index(drop=True)
     n = len(out)
     if n == 0:
@@ -782,19 +888,86 @@ def recluster_with_constraints(
         out["umap_x"] = np.arange(n, dtype=float)
         out["umap_y"] = np.zeros(n, dtype=float)
 
-    k = max(2, min(int(n_clusters), n))
-    km = KMeans(n_clusters=k, random_state=42, n_init=10)
-    raw_labels = km.fit_predict(dense_vecs)
+    # 重複を除いた有効なシードインデックスを取得
+    seed_indices: list[int] = []
+    if seed_comment_ids and "comment_id" in out.columns:
+        cid_to_idx = {str(cid): idx for idx, cid in enumerate(out["comment_id"].astype(str).tolist())}
+        seen_idx: set[int] = set()
+        for scid in seed_comment_ids:
+            idx = cid_to_idx.get(str(scid))
+            if idx is not None and idx not in seen_idx:
+                seed_indices.append(idx)
+                seen_idx.add(idx)
 
-    centroids_norm = normalize(km.cluster_centers_, norm="l2")
-    sims = np.zeros(n, dtype=float)
-    final_labels = raw_labels.copy()
-    for i in range(n):
-        c = raw_labels[i]
-        sim_val = float(cosine_similarity(dense_vecs[i].reshape(1, -1), centroids_norm[c].reshape(1, -1))[0, 0])
-        sims[i] = round(max(0.0, sim_val), 3)
-        if sim_val < float(min_similarity):
-            final_labels[i] = -1
+    k = max(2, min(int(n_clusters), n))
+
+    if len(seed_indices) >= 2:
+        # 複数シード指定：各シードをクラスター1, 2, ... の中心とし、全コメントを排他割り当て
+        centroids_norm = normalize(dense_vecs[seed_indices], norm="l2")
+        sim_matrix = cosine_similarity(dense_vecs, centroids_norm)
+        best_c = np.argmax(sim_matrix, axis=1)
+        best_sim = np.max(sim_matrix, axis=1)
+
+        final_labels = best_c.copy()
+        sims = np.round(np.maximum(0.0, best_sim), 3)
+        for i in range(n):
+            if sims[i] < float(min_similarity):
+                final_labels[i] = -1
+        # 各シード自身は必ず担当クラスターに固定（重複なし）
+        for c_idx, doc_idx in enumerate(seed_indices):
+            final_labels[doc_idx] = c_idx
+            sims[doc_idx] = 1.0
+
+    elif len(seed_indices) == 1:
+        # 1件シード指定：類似コメントをクラスター1（0）に排他割り当てし、残りを自動クラスタリング
+        s_idx = seed_indices[0]
+        seed_vec = normalize(dense_vecs[s_idx : s_idx + 1], norm="l2")
+        sim_to_seed = cosine_similarity(dense_vecs, seed_vec).ravel()
+
+        thresh_c0 = max(float(min_similarity), float(np.quantile(sim_to_seed, max(0.5, 1.0 - 1.0 / k))))
+        in_c0 = sim_to_seed >= thresh_c0
+        in_c0[s_idx] = True
+
+        final_labels = np.full(n, -1, dtype=int)
+        sims = np.zeros(n, dtype=float)
+        final_labels[in_c0] = 0
+        sims[in_c0] = np.round(np.maximum(0.0, sim_to_seed[in_c0]), 3)
+        sims[s_idx] = 1.0
+
+        rem_indices = np.where(~in_c0)[0]
+        centroids_list = [seed_vec[0]]
+        if len(rem_indices) >= 2 and k >= 2:
+            rem_k = min(k - 1, len(rem_indices))
+            km_rem = KMeans(n_clusters=rem_k, random_state=42, n_init=10)
+            rem_raw = km_rem.fit_predict(dense_vecs[rem_indices])
+            rem_centroids = normalize(km_rem.cluster_centers_, norm="l2")
+            for c_vec in rem_centroids:
+                centroids_list.append(c_vec)
+            for local_i, doc_i in enumerate(rem_indices):
+                c_sub = int(rem_raw[local_i])
+                sim_val = float(cosine_similarity(dense_vecs[doc_i : doc_i + 1], rem_centroids[c_sub : c_sub + 1])[0, 0])
+                sims[doc_i] = round(max(0.0, sim_val), 3)
+                final_labels[doc_i] = (c_sub + 1) if sim_val >= float(min_similarity) else -1
+        elif len(rem_indices) == 1:
+            final_labels[rem_indices[0]] = 1
+            sims[rem_indices[0]] = 1.0
+            centroids_list.append(dense_vecs[rem_indices[0]])
+        centroids_norm = normalize(np.vstack(centroids_list), norm="l2")
+
+    else:
+        # 従来の自動クラスタリング（KMeans）
+        km = KMeans(n_clusters=k, random_state=42, n_init=10)
+        raw_labels = km.fit_predict(dense_vecs)
+
+        centroids_norm = normalize(km.cluster_centers_, norm="l2")
+        sims = np.zeros(n, dtype=float)
+        final_labels = raw_labels.copy()
+        for i in range(n):
+            c = raw_labels[i]
+            sim_val = float(cosine_similarity(dense_vecs[i].reshape(1, -1), centroids_norm[c].reshape(1, -1))[0, 0])
+            sims[i] = round(max(0.0, sim_val), 3)
+            if sim_val < float(min_similarity):
+                final_labels[i] = -1
 
     out["context_similarity"] = sims
     out["cluster"] = final_labels
