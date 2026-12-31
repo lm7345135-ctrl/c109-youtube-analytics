@@ -362,7 +362,7 @@ def _open_export_preview_dialog(report_md: str, png_bytes: bytes | None, df: pd.
         if png_bytes:
             st.image(png_bytes, caption="印刷・資料貼付用 高解像度 PNG (300DPI)", width="stretch")
         else:
-            st.info("まだ PNG 画像が生成されていません。サイドバーの「最新の PDF / PNG を生成」を押してからプレビューを開くと表示されます。")
+            st.info("まだ PNG 画像が生成されていません。サイドバーの「PDF / PNG を生成」を押してからプレビューを開くと表示されます。")
     with pt3:
         st.markdown(
             f"**PDF 出力内容の構成概要**\n"
@@ -385,68 +385,76 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
         "紙・配布資料用レポート出力 (MD / PDF / PNG)",
         expanded=(st.session_state.get("active_sidebar_panel") == "export"),
     ):
-        selected_sections = st.multiselect(
-            "Markdown に含める項目",
-            REPORT_SECTION_OPTIONS,
-            default=REPORT_SECTION_OPTIONS,
-            key="sidebar_export_sections",
-            on_change=_set_sidebar_panel,
-            args=("export",),
-        )
-        portfolio_df = st.session_state.get("latest_pulp_selected")
-        report_md = generate_markdown_report(
-            df, stats, include_sections=selected_sections, selected_portfolio=portfolio_df,
-        )
-
-        if st.button(
-            "レポート内容を事前プレビュー",
-            key="btn_preview_exports",
-            width="stretch",
-            on_click=_set_sidebar_panel,
-            args=("export",),
-        ):
-            _open_export_preview_dialog(report_md, st.session_state.get("cached_png_bytes"), df, stats)
-
-        st.download_button(
-            label="Markdown をダウンロード",
-            data=report_md.encode("utf-8"),
-            file_name="c109_analytics_report.md",
-            mime="text/markdown",
-            width="stretch",
-            key="sb_dl_md",
-        )
-
-        if st.button(
-            "最新の PDF / PNG を生成",
-            key="btn_generate_exports",
-            type="primary",
-            width="stretch",
-            on_click=_set_sidebar_panel,
-            args=("export",),
-        ):
-            with st.spinner("PDF と高解像度 PNG (300DPI) を生成中..."):
-                st.session_state["cached_pdf_bytes"] = generate_pdf_report(df, stats)
-                st.session_state["cached_png_bytes"] = generate_highres_png(df, stats)
-                st.session_state["cached_export_time"] = datetime.datetime.now().strftime("%H:%M:%S")
-
-        if "cached_pdf_bytes" in st.session_state and "cached_png_bytes" in st.session_state:
-            st.caption(f"生成済み（{st.session_state.get('cached_export_time', '')}）")
-            st.download_button(
-                label="PDF レポートを保存",
-                data=st.session_state["cached_pdf_bytes"],
-                file_name="c109_analytics_report.pdf",
-                mime="application/pdf",
-                width="stretch",
-                key="sb_dl_pdf",
+        with st.container(border=True):
+            st.markdown("**Markdown レポート**")
+            selected_sections = st.multiselect(
+                "含める項目",
+                REPORT_SECTION_OPTIONS,
+                default=REPORT_SECTION_OPTIONS,
+                key="sidebar_export_sections",
+                on_change=_set_sidebar_panel,
+                args=("export",),
             )
-            st.download_button(
-                label="高解像度 PNG を保存 (300DPI)",
-                data=st.session_state["cached_png_bytes"],
-                file_name="c109_analytics_300dpi.png",
-                mime="image/png",
-                width="stretch",
-                key="sb_dl_png",
+            portfolio_df = st.session_state.get("latest_pulp_selected")
+            report_md = generate_markdown_report(
+                df, stats, include_sections=selected_sections, selected_portfolio=portfolio_df,
             )
+            b1, b2 = st.columns(2)
+            with b1:
+                if st.button(
+                    "プレビュー",
+                    key="btn_preview_exports",
+                    width="stretch",
+                    on_click=_set_sidebar_panel,
+                    args=("export",),
+                ):
+                    _open_export_preview_dialog(report_md, st.session_state.get("cached_png_bytes"), df, stats)
+            with b2:
+                st.download_button(
+                    label="MD 保存",
+                    data=report_md.encode("utf-8"),
+                    file_name="c109_analytics_report.md",
+                    mime="text/markdown",
+                    width="stretch",
+                    key="sb_dl_md",
+                )
+
+        with st.container(border=True):
+            st.markdown("**印刷用 PDF ＆ 高解像度 PNG**")
+            if st.button(
+                "最新の PDF / PNG を生成",
+                key="btn_generate_exports",
+                type="primary",
+                width="stretch",
+                on_click=_set_sidebar_panel,
+                args=("export",),
+            ):
+                with st.spinner("PDF と 300DPI PNG を生成中..."):
+                    st.session_state["cached_pdf_bytes"] = generate_pdf_report(df, stats)
+                    st.session_state["cached_png_bytes"] = generate_highres_png(df, stats)
+                    st.session_state["cached_export_time"] = datetime.datetime.now().strftime("%H:%M:%S")
+
+            if "cached_pdf_bytes" in st.session_state and "cached_png_bytes" in st.session_state:
+                st.caption(f"生成済み（{st.session_state.get('cached_export_time', '')}）")
+                d1, d2 = st.columns(2)
+                with d1:
+                    st.download_button(
+                        label="PDF 保存",
+                        data=st.session_state["cached_pdf_bytes"],
+                        file_name="c109_analytics_report.pdf",
+                        mime="application/pdf",
+                        width="stretch",
+                        key="sb_dl_pdf",
+                    )
+                with d2:
+                    st.download_button(
+                        label="PNG 保存",
+                        data=st.session_state["cached_png_bytes"],
+                        file_name="c109_analytics_300dpi.png",
+                        mime="image/png",
+                        width="stretch",
+                        key="sb_dl_png",
+                    )
 
     if "sb_guide_input" not in st.session_state:
         st.session_state["sb_guide_input"] = ""
@@ -460,19 +468,21 @@ def render_sidebar_export_and_guide(df: pd.DataFrame) -> None:
         "操作ガイド Q&A ボット (無料)",
         expanded=(st.session_state.get("active_sidebar_panel") == "qa"),
     ):
-        guide_q = st.text_input(
-            "知りたい機能・用語を入力",
-            placeholder="例: クラスター / PuLP / p値 / PDF",
-            key="sb_guide_input",
-            on_change=_set_sidebar_panel,
-            args=("qa",),
-        )
-        if guide_q.strip():
-            st.info(answer_guide_bot(guide_q))
+        with st.container(border=True):
+            guide_q = st.text_input(
+                "知りたい機能・用語を入力",
+                placeholder="例: クラスター / PuLP / p値 / PDF",
+                key="sb_guide_input",
+                on_change=_set_sidebar_panel,
+                args=("qa",),
+            )
+            st.caption("対応語: `クラスター` `代表コメント` `A/Bテスト` `多言語` `レポート出力`")
+            if guide_q.strip():
+                st.info(answer_guide_bot(guide_q))
 
 
 def render_ab_inline_section(df: pd.DataFrame) -> None:
-    """パネル1：AI要約モデルの選考（コンパクト構成＋分かりやすい統計解説付き）"""
+    """パネル1：AI要約モデルの選考（初心者向けの分かりやすい統計補足付き）"""
     _init_ab_state()
     service_url = st.session_state.get("cloud_run_url", "")
     id_token = st.session_state.get("cloud_run_token", "")
@@ -565,15 +575,15 @@ def render_ab_inline_section(df: pd.DataFrame) -> None:
                 f"QLoRA {stats['prob_qlora_better']}% vs Gemini {stats['prob_gemini_better']}%",
             )
             st.caption(
-                "直感的な見方：今の投票結果から『本当に優れている確率』をベータ分布で算出しています。数値が大きいモデルほど継続的に好まれる可能性が高いです。"
+                "ざっくり補足：これまでの投票結果から『どっちの AI のほうが本当に優秀そうか』を確率（％）で表した数字です。数値が大きい側が優勢で、90% を超えてくるとかなり信頼できます。"
             )
         with s2:
             if stats["small_sample_warning"]:
-                st.metric("二項検定 p 値（少標本用）", f"p = {stats['binom_p_value']}")
+                st.metric("二項検定 p 値", f"p = {stats['binom_p_value']}")
             else:
                 st.metric("カイ二乗検定 p 値", f"p = {stats['chi2_p_value']}")
             st.caption(
-                "直感的な見方：『たまたま偶然に差がついただけ』の確率です。0.05 未満なら偶然ではなく統計的に意味のある差（GOサイン）と判断できます。"
+                "ざっくり補足：『この勝ち負けがたまたま偶然だった確率』です。数字が小さいほど偶然ではなく、0.05（5%）を下回ったら『本当に差がある（GOサイン）』と判断できます。"
             )
 
 

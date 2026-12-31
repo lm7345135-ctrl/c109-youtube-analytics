@@ -1020,7 +1020,10 @@ def render_fast_path_sidebar() -> None:
             else:
                 st.sidebar.warning(msg)
     else:
-        x_query = st.sidebar.text_input("対象キーワード / アカウント名（任意）", placeholder="例: #ウマ娘", key="x_target_label")
+        is_x_account = "アカウント" in selected_mode
+        x_label = "アカウント名をここに入力" if is_x_account else "対象キーワードをここに入力"
+        x_placeholder = "例: @uma_musu" if is_x_account else "例: #ウマ娘"
+        x_query = st.sidebar.text_input(x_label, placeholder=x_placeholder, key="x_target_label")
         uploaded = st.sidebar.file_uploader("X 拡張機能抽出ファイル (.json / .jsonl / .csv)", type=["json", "jsonl", "csv"], key="x_dom_uploader")
         if uploaded is not None:
             upload_sig = f"{uploaded.name}:{uploaded.size}:{x_query}"
@@ -1070,7 +1073,6 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
         "ファンペルソナ AI (仮想インタビュー)",
         expanded=(st.session_state.get("active_sidebar_panel") == "persona"),
     ):
-        st.caption("無料枠・ローカル処理で動くため課金は一切発生しません。")
         if len(df) == 0:
             st.caption("対象データがありません。")
         else:
@@ -1079,79 +1081,81 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
                 (df[df["cluster"] == c]["cluster_label"].iloc[0] if "cluster_label" in df.columns else f"クラスター{int(c) + 1}"): int(c)
                 for c in ordered_cids
             }
-            chosen_label = st.selectbox(
-                "対象クラスター", list(cluster_opts.keys()), key="persona_island_select",
-                on_change=_set_sidebar_panel, args=("persona",),
-            )
 
-            use_rule_based = st.checkbox(
-                "実コメント準拠のルールベース回答",
-                value=False,
-                key="persona_use_rule_based",
-                on_change=_set_sidebar_panel,
-                args=("persona",),
-            )
-            st.caption("参考：対象クラスター内の実コメントから質問文のキーワードに近いコメントといいね数上位のコメントをAIなしで自動抽出します")
-
-            ai_choices = _get_ai_only_model_choices()
-            selected_ai_model = st.selectbox(
-                "使用AIモデル",
-                ai_choices,
-                format_func=_strip_parens,
-                key="persona_model_select",
-                disabled=use_rule_based,
-                on_change=_set_sidebar_panel,
-                args=("persona",),
-            )
-
-            enable_fallback = st.checkbox(
-                "自動フォールバックを有効にする",
-                value=True,
-                key="persona_enable_fallback",
-                disabled=use_rule_based,
-                on_change=_set_sidebar_panel,
-                args=("persona",),
-            )
-            st.caption("参考：\n上限到達時はGemini➡Groq➡HF➡実コメント準拠のルールベース回答の順番に適用されます")
+            with st.container(border=True):
+                st.markdown("**対象・回答方式**")
+                chosen_label = st.selectbox(
+                    "対象クラスター", list(cluster_opts.keys()), key="persona_island_select",
+                    on_change=_set_sidebar_panel, args=("persona",),
+                )
+                use_rule_based = st.checkbox(
+                    "実コメント準拠のルールベース回答",
+                    value=False,
+                    key="persona_use_rule_based",
+                    on_change=_set_sidebar_panel,
+                    args=("persona",),
+                    help="AIを使わず、質問語に近い実コメントといいね上位コメントから自動回答します。",
+                )
+                ai_choices = _get_ai_only_model_choices()
+                selected_ai_model = st.selectbox(
+                    "使用AIモデル",
+                    ai_choices,
+                    format_func=_strip_parens,
+                    key="persona_model_select",
+                    disabled=use_rule_based,
+                    on_change=_set_sidebar_panel,
+                    args=("persona",),
+                )
+                enable_fallback = st.checkbox(
+                    "自動フォールバックを有効にする",
+                    value=True,
+                    key="persona_enable_fallback",
+                    disabled=use_rule_based,
+                    on_change=_set_sidebar_panel,
+                    args=("persona",),
+                    help="上限到達時は Gemini → Groq → HF → ルールベース の順に自動切替します。",
+                )
 
             chosen_cid = cluster_opts[chosen_label]
 
-            with st.form("persona_chat_form", clear_on_submit=False):
-                q = st.text_input("質問を入力", value="一番心が動いたポイントと次回への期待は？")
-                submitted = st.form_submit_button(
-                    "OK", type="primary", width="stretch",
-                    on_click=_set_sidebar_panel, args=("persona",),
-                )
-            if submitted and q.strip():
-                with st.spinner("回答を作成中..."):
-                    if use_rule_based:
-                        res = answer_as_persona(df, chosen_cid, q, model_choice=_get_rule_based_model_key())
-                        st.session_state["persona_chat"].append({"role": "user", "content": f"【{chosen_label}】{q}"})
-                        st.session_state["persona_chat"].append(
-                            {"role": "assistant", "content": f"{res['answer']}\n\n*方式: `実コメント準拠のルールベース回答` / 根拠: {', '.join(res['citations'])}*"}
-                        )
-                        st.rerun()
-                    else:
-                        res = answer_as_persona(df, chosen_cid, q, model_choice=selected_ai_model)
-                        if (not enable_fallback) and (not _did_model_match_strict(selected_ai_model, res.get("mode", ""))):
-                            st.error(
-                                f"解析エラー：選択したモデル（{_strip_parens(selected_ai_model)}）に接続できませんでした（APIキー未設定または上限到達）。"
-                                "上の「自動フォールバックを有効にする」または「実コメント準拠のルールベース回答」をオンにして再実行してください。"
-                            )
-                        else:
+            with st.container(border=True):
+                st.markdown("**インタビュー**")
+                with st.form("persona_chat_form", clear_on_submit=False):
+                    q = st.text_input("質問を入力", value="一番心が動いたポイントと次回への期待は？")
+                    submitted = st.form_submit_button(
+                        "質問する", type="primary", width="stretch",
+                        on_click=_set_sidebar_panel, args=("persona",),
+                    )
+                if submitted and q.strip():
+                    with st.spinner("回答を作成中..."):
+                        if use_rule_based:
+                            res = answer_as_persona(df, chosen_cid, q, model_choice=_get_rule_based_model_key())
                             st.session_state["persona_chat"].append({"role": "user", "content": f"【{chosen_label}】{q}"})
                             st.session_state["persona_chat"].append(
-                                {"role": "assistant", "content": f"{res['answer']}\n\n*model: `{res['mode']}` / 根拠: {', '.join(res['citations'])}*"}
+                                {"role": "assistant", "content": f"{res['answer']}\n\n*方式: `実コメント準拠のルールベース回答` / 根拠: {', '.join(res['citations'])}*"}
                             )
                             st.rerun()
+                        else:
+                            res = answer_as_persona(df, chosen_cid, q, model_choice=selected_ai_model)
+                            if (not enable_fallback) and (not _did_model_match_strict(selected_ai_model, res.get("mode", ""))):
+                                st.error(
+                                    f"解析エラー：選択したモデル（{_strip_parens(selected_ai_model)}）に接続できませんでした（APIキー未設定または上限到達）。"
+                                    "「自動フォールバック」または「ルールベース回答」をオンにして再実行してください。"
+                                )
+                            else:
+                                st.session_state["persona_chat"].append({"role": "user", "content": f"【{chosen_label}】{q}"})
+                                st.session_state["persona_chat"].append(
+                                    {"role": "assistant", "content": f"{res['answer']}\n\n*model: `{res['mode']}` / 根拠: {', '.join(res['citations'])}*"}
+                                )
+                                st.rerun()
 
-            if st.session_state["persona_chat"]:
-                st.button("会話履歴をクリア", key="btn_clear_persona", width="stretch", on_click=_clear_persona_chat)
-                for msg in st.session_state["persona_chat"][-2:]:
-                    if msg["role"] == "user":
-                        st.markdown(f"**あなた:** {msg['content']}")
-                    else:
-                        st.info(msg["content"])
+                if st.session_state["persona_chat"]:
+                    st.button("会話履歴をクリア", key="btn_clear_persona", width="stretch", on_click=_clear_persona_chat)
+                    for msg in st.session_state["persona_chat"][-2:]:
+                        if msg["role"] == "user":
+                            st.markdown(f"**あなた:** {msg['content']}")
+                        else:
+                            st.info(msg["content"])
 
     preset_keys = list(MULTILINGUAL_PRESETS.keys())
     if "sb_intl_text" not in st.session_state:
@@ -1166,26 +1170,29 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
         "多言語・文化文脈ナビ (海外スラング)",
         expanded=(st.session_state.get("active_sidebar_panel") == "intl"),
     ):
-        st.selectbox(
-            "言語選択",
-            preset_keys,
-            format_func=_format_lang_preset_choice,
-            key="sb_intl_preset",
-            on_change=_sync_intl_preset,
-        )
-        custom_intl = st.text_area(
-            "解析対象（英/韓/中など自由入力）", height=70, key="sb_intl_text",
-            on_change=_set_sidebar_panel, args=("intl",),
-        )
-        if custom_intl.strip():
-            analyzed = analyze_multilingual_comment(custom_intl)
-            st.info(f"**判定言語:** {analyzed['lang_label']}\n\n{analyzed['cultural_note']}")
+        with st.container(border=True):
+            st.markdown("**スラング・文脈解析**")
+            st.selectbox(
+                "言語選択",
+                preset_keys,
+                format_func=_format_lang_preset_choice,
+                key="sb_intl_preset",
+                on_change=_sync_intl_preset,
+            )
+            custom_intl = st.text_area(
+                "解析対象（英/韓/中など自由入力）", height=70, key="sb_intl_text",
+                on_change=_set_sidebar_panel, args=("intl",),
+            )
+            if custom_intl.strip():
+                analyzed = analyze_multilingual_comment(custom_intl)
+                st.info(f"**判定言語:** {analyzed['lang_label']}\n\n{analyzed['cultural_note']}")
 
         notes = explain_multilingual_context(df)
         if notes:
-            st.caption("データ内の海外コメント:")
-            for item in notes[:3]:
-                st.caption(f"・[{item['lang_label']}] いいね{item['like_count']} {item['original_text'][:40]}")
+            with st.container(border=True):
+                st.markdown("**データ内の海外コメント**")
+                for item in notes[:3]:
+                    st.caption(f"・[{item['lang_label']}] いいね{item['like_count']} {item['original_text'][:40]}")
 
 
 def render_sidebar_developer_settings() -> None:
@@ -1199,32 +1206,39 @@ def render_sidebar_developer_settings() -> None:
 
     render_hover_tip(
         "開発者設定",
-        "通常の閲覧では変更不要です。独自のYouTube APIキーやCloud Run接続先を切り替えたい場合のみ使います。",
+        "通常の閲覧では変更不要です。YouTube APIキーやCloud Run接続先・認証トークンを設定したい場合のみ使います。",
         target=st.sidebar,
     )
     with st.sidebar.expander("開発者・高度な接続設定 (API鍵・URL)", expanded=False):
-        service_url = st.text_input("Cloud Run URL", value=default_url, key="dev_cloud_run_url")
-        id_token = st.text_input("Bearer トークン (任意)", type="password", key="dev_bearer_token")
-        yt_api_key = st.text_input("YouTube Data API v3 キー (任意)", value=default_yt_key, type="password", key="dev_yt_key")
-        backend_lbl = st.session_state.get("last_embedding_backend", "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)")
-        st.caption(
-            f"Cloud Run: `{'設定済み' if service_url.strip() else '未設定'}` / "
-            f"YouTube鍵: `{'設定済み' if yt_api_key.strip() else '未設定'}`\n"
-            f"文脈ベクトル: `{backend_lbl}`"
-        )
+        with st.container(border=True):
+            st.markdown("**接続・認証設定**")
+            service_url = st.text_input("Cloud Run URL", value=default_url, key="dev_cloud_run_url")
+            id_token = st.text_input("Bearer トークン (任意)", type="password", key="dev_bearer_token")
+            st.caption("X利用時はコチラ（Cloud Run 連携時の認証トークン）")
+            yt_api_key = st.text_input("YouTube Data API v3 キー (任意)", value=default_yt_key, type="password", key="dev_yt_key")
+            st.caption("YouTube利用時はコチラ")
 
-        if st.button("MLOps ルーター状態を取得", width="stretch", key="btn_mlops_status"):
-            headers = {"Authorization": f"Bearer {id_token}"} if id_token.strip() else {}
-            try:
-                resp = requests.get(f"{service_url.rstrip('/')}/mlops/status", headers=headers, timeout=15)
-                if resp.status_code == 200:
-                    data = resp.json().get("router", {})
-                    st.success(f"Backend: {data.get('backend')} / Pulls: {data.get('total_pulls')}")
-                    st.json(data.get("ucb_scores", {}))
-                else:
-                    st.warning(f"HTTP {resp.status_code}: IAM認証トークン入力で本番連動します。")
-            except Exception as e:
-                st.error(f"接続エラー: {e}")
+        with st.container(border=True):
+            st.markdown("**ステータス ＆ MLOps 確認**")
+            backend_lbl = st.session_state.get("last_embedding_backend", "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)")
+            st.caption(
+                f"Cloud Run: `{'設定済み' if service_url.strip() else '未設定'}` / "
+                f"YouTube鍵: `{'設定済み' if yt_api_key.strip() else '未設定'}`\n"
+                f"文脈ベクトル: `{backend_lbl}`"
+            )
+
+            if st.button("MLOps ルーター状態を取得", width="stretch", key="btn_mlops_status"):
+                headers = {"Authorization": f"Bearer {id_token}"} if id_token.strip() else {}
+                try:
+                    resp = requests.get(f"{service_url.rstrip('/')}/mlops/status", headers=headers, timeout=15)
+                    if resp.status_code == 200:
+                        data = resp.json().get("router", {})
+                        st.success(f"Backend: {data.get('backend')} / Pulls: {data.get('total_pulls')}")
+                        st.json(data.get("ucb_scores", {}))
+                    else:
+                        st.warning(f"HTTP {resp.status_code}: IAM認証トークン入力で本番連動します。")
+                except Exception as e:
+                    st.error(f"接続エラー: {e}")
 
     st.session_state["cloud_run_url"] = service_url
     st.session_state["cloud_run_token"] = id_token
@@ -1311,7 +1325,6 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
             column_config=sel_col_cfg,
         )
 
-        # 分かりやすい説明文を残したコンパクトな設定カード
         with st.container(border=True):
             top_l, top_r = st.columns([3.2, 1.3])
             with top_l:
@@ -1999,7 +2012,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
 
     _, _, summary_map = get_active_summary_model_and_map(working_df)
 
-    # 1) 上位エンゲージメントコメント（開きたたみタブ形式）
     with st.expander("上位エンゲージメントコメント (行クリックで返信上位3件)", expanded=False):
         ranked_base = working_df.copy()
         ranked_base["learning_boost"] = comment_boost.values if len(comment_boost) == len(ranked_base) else 0.0
@@ -2067,7 +2079,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                     else:
                         st.caption("このコメントには返信データがありません。")
 
-    # 2) メイングラフの表示切替（開きたたみタブ形式）
     with st.expander("メイングラフの表示切替", expanded=False):
         map_mode = st.radio(
             "グラフ種別を選択",
@@ -2158,7 +2169,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
             if int(working_df["reply_count"].max()) == 0:
                 st.caption("補足：現在の蓄積データは返信数がすべて 0 件のため、横軸 0 の位置に縦並びで表示されています（API直接取得やサンプルで横方向にも広がります）。")
 
-    # 3) クラスター別 コメント数・感情構成サマリー（開きたたみタブ形式）
     with st.expander("クラスター別 コメント数・感情構成サマリー", expanded=False):
         summary_tbl = _build_cluster_summary_table(working_df)
         st.dataframe(
@@ -2173,7 +2183,6 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
             },
         )
 
-    # 4) 全コメント一覧（分析条件を全無視して読み込み表示・単語3枠絞り込み付き）
     with st.expander(f"全コメント一覧（条件無視・読み込み全 {len(df):,} 件 / 単語絞り込み）", expanded=False):
         rk1, rk2, rk3, rk4, rk5 = st.columns([1.3, 1.3, 1.3, 1.3, 0.9])
         with rk1:
