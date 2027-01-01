@@ -50,7 +50,6 @@ from persona_ai import (
     MULTILINGUAL_PRESETS,
     analyze_multilingual_comment,
     answer_as_persona,
-    explain_multilingual_context,
 )
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -80,6 +79,20 @@ st.set_page_config(
 def _strip_parens(text: str) -> str:
     s = re.sub(r"[（(][^）)]*[）)]", "", str(text))
     return re.sub(r"\s+", " ", s).strip()
+
+
+def _format_ai_model_with_beginner_note(choice: str) -> str:
+    base = _strip_parens(choice)
+    low = base.lower()
+    if "gemini" in low:
+        return f"{base}（Google製の高精度AI・日本語の自然な要約に強い）"
+    if "groq" in low:
+        return f"{base}（超高速に応答するクラウドAI・待ち時間が短い）"
+    if "hf" in low or "hugging" in low:
+        return f"{base}（オープンソースAI・無料で幅広く試せる）"
+    if "qlora" in low or "lora" in low:
+        return f"{base}（軽量チューニングAI・特定ジャンル表現に特化）"
+    return f"{base}（AIモデルによる自動回答）"
 
 
 def _parse_exclude_terms(raw_query: str) -> list[str]:
@@ -935,6 +948,58 @@ def _enable_learning_panel() -> None:
     st.session_state["active_main_panel"] = "pulp"
 
 
+def _render_sidebar_auth_and_dev_settings() -> tuple[str, str, str]:
+    """APIキー・トークン入力と開発者設定をサイドバー上部（データ取得内）に配置する"""
+    default_url = os.getenv("CLOUD_RUN_URL", "https://youtube-fast-path-service-643940969500.us-central1.run.app")
+    default_yt_key = os.getenv("YOUTUBE_API_KEY", "")
+    if not default_yt_key:
+        try:
+            default_yt_key = str(st.secrets.get("YOUTUBE_API_KEY", ""))
+        except Exception:
+            pass
+
+    with st.sidebar.expander("APIキー・認証トークン入力 (任意)", expanded=False):
+        id_token = st.text_input("Bearer トークン (任意)", type="password", key="dev_bearer_token")
+        st.caption("X利用時はコチラ（Cloud Run 連携時の認証トークン）")
+        yt_api_key = st.text_input("YouTube Data API v3 キー (任意)", value=default_yt_key, type="password", key="dev_yt_key")
+        st.caption("YouTube利用時はコチラ")
+
+    render_hover_tip(
+        "開発者設定",
+        "通常の閲覧では変更不要です。裏側サーバー(Cloud Run)の接続先変更や稼働ステータス確認に使います。",
+        target=st.sidebar,
+    )
+    with st.sidebar.expander("開発者・高度な接続設定 (API鍵・URL)", expanded=False):
+        service_url = st.text_input("Cloud Run URL", value=default_url, key="dev_cloud_run_url")
+        st.caption("裏側で高速データ取得・AI学習保存を行う Google Cloud サーバーの接続先です（通常は変更不要）。")
+
+        st.markdown("**ステータス ＆ MLOps 確認**")
+        backend_lbl = st.session_state.get("last_embedding_backend", "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)")
+        st.caption(
+            f"・**Cloud Run**: `{'設定済み' if service_url.strip() else '未設定'}`（裏側サーバー接続先）\n"
+            f"・**YouTube鍵**: `{'設定済み' if yt_api_key.strip() else '未設定'}`（API直接取得用の鍵）\n"
+            f"・**文脈ベクトル**: `{backend_lbl}`（コメントの意味の近さを計算する方式）"
+        )
+
+        if st.button("MLOps ルーター状態を取得", width="stretch", key="btn_mlops_status"):
+            headers = {"Authorization": f"Bearer {id_token}"} if id_token.strip() else {}
+            try:
+                resp = requests.get(f"{service_url.rstrip('/')}/mlops/status", headers=headers, timeout=15)
+                if resp.status_code == 200:
+                    data = resp.json().get("router", {})
+                    st.success(f"Backend: {data.get('backend')} / Pulls: {data.get('total_pulls')}")
+                    st.json(data.get("ucb_scores", {}))
+                else:
+                    st.warning(f"HTTP {resp.status_code}: IAM認証トークン入力で本番連動します。")
+            except Exception as e:
+                st.error(f"接続エラー: {e}")
+        st.caption("※ MLOps ルーター状態：Firestoreに蓄積された各AIモデルの評価回数と優先度スコアを確認します。")
+
+    st.session_state["cloud_run_url"] = service_url
+    st.session_state["cloud_run_token"] = id_token
+    return service_url, id_token, yt_api_key
+
+
 def render_fast_path_sidebar() -> None:
     st.sidebar.markdown("**1. データ取得**")
     selected_mode = st.sidebar.selectbox(
@@ -946,20 +1011,12 @@ def render_fast_path_sidebar() -> None:
     )
     st.sidebar.caption(SOURCE_GUIDE_TEXT[selected_mode])
 
-    service_url = st.session_state.get(
-        "cloud_run_url",
-        os.getenv("CLOUD_RUN_URL", "https://youtube-fast-path-service-643940969500.us-central1.run.app"),
-    )
-    id_token = st.session_state.get("cloud_run_token", "")
-    yt_api_key = _get_youtube_api_key_silent()
-
     if selected_mode.startswith("YouTube"):
         is_channel = "チャンネル" in selected_mode
         input_label = "対象URLをここに入力" if is_channel else "検索キーワードをここに入力"
         placeholder = "https://www.youtube.com/@..." if is_channel else "例: ウマ娘 ライブ 演出"
         target_input = st.sidebar.text_input(input_label, placeholder=placeholder, key="yt_target_input")
         has_target = bool(target_input.strip())
-        has_yt_key = bool(yt_api_key.strip())
 
         with st.sidebar.expander("取得規模の調整", expanded=False):
             yt_max_videos = st.radio(
@@ -982,6 +1039,9 @@ def render_fast_path_sidebar() -> None:
                 f"最大 {est_max:,} 件（評価順） / 約 {est_units} ユニット（1日上限の約 {est_units / 100:.1f}%）"
             )
 
+        service_url, id_token, yt_api_key = _render_sidebar_auth_and_dev_settings()
+        has_yt_key = bool(yt_api_key.strip())
+
         col_a, col_b = st.sidebar.columns(2)
         with col_a:
             run_cloud = st.button("Cloud Run 実行", type="primary", width="stretch", disabled=not has_target)
@@ -990,7 +1050,7 @@ def render_fast_path_sidebar() -> None:
         if not has_target:
             st.sidebar.caption("入力すると実行ボタンが有効になります。")
         elif not has_yt_key:
-            st.sidebar.caption("※ API直接取得を使うには最下部の「開発者・高度な接続設定」でYouTube APIキーを入力してください。")
+            st.sidebar.caption("※ API直接取得を使うには上の「APIキー・認証トークン入力」でYouTube APIキーを入力してください。")
 
         if run_cloud:
             with st.spinner("Cloud Run Fast Path を実行中..."):
@@ -1025,6 +1085,8 @@ def render_fast_path_sidebar() -> None:
         x_placeholder = "例: @uma_musu" if is_x_account else "例: #ウマ娘"
         x_query = st.sidebar.text_input(x_label, placeholder=x_placeholder, key="x_target_label")
         uploaded = st.sidebar.file_uploader("X 拡張機能抽出ファイル (.json / .jsonl / .csv)", type=["json", "jsonl", "csv"], key="x_dom_uploader")
+        _render_sidebar_auth_and_dev_settings()
+
         if uploaded is not None:
             upload_sig = f"{uploaded.name}:{uploaded.size}:{x_query}"
             if st.session_state.get("_last_x_upload_sig") != upload_sig:
@@ -1065,14 +1127,15 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
     st.sidebar.divider()
     st.sidebar.markdown("**2. 補助機能・設定**")
     render_hover_tip(
-        "ペルソナAI",
-        "選んだクラスターのコメントだけを根拠に、その層のファン代表AIへ無料で仮想インタビューできます。",
+        "クラスター別インタビュー",
+        "選んだクラスターのコメントだけを根拠に、その層のコメント投稿者代表AIへ無料で質問できます。",
         target=st.sidebar,
     )
     with st.sidebar.expander(
-        "ファンペルソナ AI (仮想インタビュー)",
+        "クラスター別インタビュー",
         expanded=(st.session_state.get("active_sidebar_panel") == "persona"),
     ):
+        st.caption("各クラスターに属するコメント投稿者に質問できます（順番：①対象クラスター → ②使用モデル → ③インタビュー）")
         if len(df) == 0:
             st.caption("対象データがありません。")
         else:
@@ -1082,166 +1145,117 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
                 for c in ordered_cids
             }
 
-            with st.container(border=True):
-                st.markdown("**対象・回答方式**")
-                chosen_label = st.selectbox(
-                    "対象クラスター", list(cluster_opts.keys()), key="persona_island_select",
-                    on_change=_set_sidebar_panel, args=("persona",),
-                )
-                use_rule_based = st.checkbox(
-                    "実コメント準拠のルールベース回答",
-                    value=False,
-                    key="persona_use_rule_based",
-                    on_change=_set_sidebar_panel,
-                    args=("persona",),
-                    help="AIを使わず、質問語に近い実コメントといいね上位コメントから自動回答します。",
-                )
-                ai_choices = _get_ai_only_model_choices()
-                selected_ai_model = st.selectbox(
-                    "使用AIモデル",
-                    ai_choices,
-                    format_func=_strip_parens,
-                    key="persona_model_select",
-                    disabled=use_rule_based,
-                    on_change=_set_sidebar_panel,
-                    args=("persona",),
-                )
-                enable_fallback = st.checkbox(
-                    "自動フォールバックを有効にする",
-                    value=True,
-                    key="persona_enable_fallback",
-                    disabled=use_rule_based,
-                    on_change=_set_sidebar_panel,
-                    args=("persona",),
-                    help="上限到達時は Gemini → Groq → HF → ルールベース の順に自動切替します。",
-                )
-
+            # ① 対象クラスター
+            st.markdown("**① 対象クラスター**")
+            chosen_label = st.selectbox(
+                "対象クラスター(コメント頻出語TOP3を表示)",
+                list(cluster_opts.keys()),
+                key="persona_island_select",
+                on_change=_set_sidebar_panel,
+                args=("persona",),
+            )
             chosen_cid = cluster_opts[chosen_label]
 
-            with st.container(border=True):
-                st.markdown("**インタビュー**")
-                with st.form("persona_chat_form", clear_on_submit=False):
-                    q = st.text_input("質問を入力", value="一番心が動いたポイントと次回への期待は？")
-                    submitted = st.form_submit_button(
-                        "質問する", type="primary", width="stretch",
-                        on_click=_set_sidebar_panel, args=("persona",),
-                    )
-                if submitted and q.strip():
-                    with st.spinner("回答を作成中..."):
-                        if use_rule_based:
-                            res = answer_as_persona(df, chosen_cid, q, model_choice=_get_rule_based_model_key())
+            # ② 使用モデル
+            st.markdown("**② 使用モデル**")
+            ai_choices = _get_ai_only_model_choices()
+            use_rule_based = st.checkbox(
+                "実コメント準拠のルールベース回答（AIを使わず実コメントから抽出）",
+                value=False,
+                key="persona_use_rule_based",
+                on_change=_set_sidebar_panel,
+                args=("persona",),
+            )
+            selected_ai_model = st.selectbox(
+                "使用AIモデル",
+                ai_choices,
+                format_func=_format_ai_model_with_beginner_note,
+                key="persona_model_select",
+                disabled=use_rule_based,
+                on_change=_set_sidebar_panel,
+                args=("persona",),
+            )
+            st.caption(
+                "・**Gemini**：自然な日本語要約が得意な Google 製 AI\n"
+                "・**Groq**：返答が速いクラウド AI\n"
+                "・**HF**：無料で試せるオープンソース AI"
+            )
+            enable_fallback = st.checkbox(
+                "自動フォールバックを有効にする",
+                value=True,
+                key="persona_enable_fallback",
+                disabled=use_rule_based,
+                on_change=_set_sidebar_panel,
+                args=("persona",),
+                help="上限到達時は Gemini → Groq → HF → ルールベース の順に自動切替します。",
+            )
+
+            # ③ インタビュー
+            st.markdown("**③ インタビュー**")
+            with st.form("persona_chat_form", clear_on_submit=False):
+                q = st.text_input("質問を入力", value="一番心が動いたポイントと次回への期待は？")
+                submitted = st.form_submit_button(
+                    "質問する", type="primary", width="stretch",
+                    on_click=_set_sidebar_panel, args=("persona",),
+                )
+            if submitted and q.strip():
+                with st.spinner("回答を作成中..."):
+                    if use_rule_based:
+                        res = answer_as_persona(df, chosen_cid, q, model_choice=_get_rule_based_model_key())
+                        st.session_state["persona_chat"].append({"role": "user", "content": f"【{chosen_label}】{q}"})
+                        st.session_state["persona_chat"].append(
+                            {"role": "assistant", "content": f"{res['answer']}\n\n*方式: `実コメント準拠のルールベース回答` / 根拠: {', '.join(res['citations'])}*"}
+                        )
+                        st.rerun()
+                    else:
+                        res = answer_as_persona(df, chosen_cid, q, model_choice=selected_ai_model)
+                        if (not enable_fallback) and (not _did_model_match_strict(selected_ai_model, res.get("mode", ""))):
+                            st.error(
+                                f"解析エラー：選択したモデル（{_strip_parens(selected_ai_model)}）に接続できませんでした（APIキー未設定または上限到達）。"
+                                "「自動フォールバック」または「ルールベース回答」をオンにして再実行してください。"
+                            )
+                        else:
                             st.session_state["persona_chat"].append({"role": "user", "content": f"【{chosen_label}】{q}"})
                             st.session_state["persona_chat"].append(
-                                {"role": "assistant", "content": f"{res['answer']}\n\n*方式: `実コメント準拠のルールベース回答` / 根拠: {', '.join(res['citations'])}*"}
+                                {"role": "assistant", "content": f"{res['answer']}\n\n*model: `{res['mode']}` / 根拠: {', '.join(res['citations'])}*"}
                             )
                             st.rerun()
-                        else:
-                            res = answer_as_persona(df, chosen_cid, q, model_choice=selected_ai_model)
-                            if (not enable_fallback) and (not _did_model_match_strict(selected_ai_model, res.get("mode", ""))):
-                                st.error(
-                                    f"解析エラー：選択したモデル（{_strip_parens(selected_ai_model)}）に接続できませんでした（APIキー未設定または上限到達）。"
-                                    "「自動フォールバック」または「ルールベース回答」をオンにして再実行してください。"
-                                )
-                            else:
-                                st.session_state["persona_chat"].append({"role": "user", "content": f"【{chosen_label}】{q}"})
-                                st.session_state["persona_chat"].append(
-                                    {"role": "assistant", "content": f"{res['answer']}\n\n*model: `{res['mode']}` / 根拠: {', '.join(res['citations'])}*"}
-                                )
-                                st.rerun()
 
-                if st.session_state["persona_chat"]:
-                    st.button("会話履歴をクリア", key="btn_clear_persona", width="stretch", on_click=_clear_persona_chat)
-                    for msg in st.session_state["persona_chat"][-2:]:
-                        if msg["role"] == "user":
-                            st.markdown(f"**あなた:** {msg['content']}")
-                        else:
-                            st.info(msg["content"])
+            if st.session_state["persona_chat"]:
+                st.button("会話履歴をクリア", key="btn_clear_persona", width="stretch", on_click=_clear_persona_chat)
+                for msg in st.session_state["persona_chat"][-2:]:
+                    if msg["role"] == "user":
+                        st.markdown(f"**あなた:** {msg['content']}")
+                    else:
+                        st.info(msg["content"])
 
     preset_keys = list(MULTILINGUAL_PRESETS.keys())
     if "sb_intl_text" not in st.session_state:
         st.session_state["sb_intl_text"] = MULTILINGUAL_PRESETS[preset_keys[0]]
 
     render_hover_tip(
-        "多言語ナビ",
+        "多言語スラング解説",
         "英語・韓国語・中国語など海外コメントのスラングや文化的な褒め言葉のニュアンスを日本語で解説します。",
         target=st.sidebar,
     )
     with st.sidebar.expander(
-        "多言語・文化文脈ナビ (海外スラング)",
+        "多言語スラング解説",
         expanded=(st.session_state.get("active_sidebar_panel") == "intl"),
     ):
-        with st.container(border=True):
-            st.markdown("**スラング・文脈解析**")
-            st.selectbox(
-                "言語選択",
-                preset_keys,
-                format_func=_format_lang_preset_choice,
-                key="sb_intl_preset",
-                on_change=_sync_intl_preset,
-            )
-            custom_intl = st.text_area(
-                "解析対象（英/韓/中など自由入力）", height=70, key="sb_intl_text",
-                on_change=_set_sidebar_panel, args=("intl",),
-            )
-            if custom_intl.strip():
-                analyzed = analyze_multilingual_comment(custom_intl)
-                st.info(f"**判定言語:** {analyzed['lang_label']}\n\n{analyzed['cultural_note']}")
-
-        notes = explain_multilingual_context(df)
-        if notes:
-            with st.container(border=True):
-                st.markdown("**データ内の海外コメント**")
-                for item in notes[:3]:
-                    st.caption(f"・[{item['lang_label']}] いいね{item['like_count']} {item['original_text'][:40]}")
-
-
-def render_sidebar_developer_settings() -> None:
-    default_url = os.getenv("CLOUD_RUN_URL", "https://youtube-fast-path-service-643940969500.us-central1.run.app")
-    default_yt_key = os.getenv("YOUTUBE_API_KEY", "")
-    if not default_yt_key:
-        try:
-            default_yt_key = str(st.secrets.get("YOUTUBE_API_KEY", ""))
-        except Exception:
-            pass
-
-    render_hover_tip(
-        "開発者設定",
-        "通常の閲覧では変更不要です。YouTube APIキーやCloud Run接続先・認証トークンを設定したい場合のみ使います。",
-        target=st.sidebar,
-    )
-    with st.sidebar.expander("開発者・高度な接続設定 (API鍵・URL)", expanded=False):
-        with st.container(border=True):
-            st.markdown("**接続・認証設定**")
-            service_url = st.text_input("Cloud Run URL", value=default_url, key="dev_cloud_run_url")
-            id_token = st.text_input("Bearer トークン (任意)", type="password", key="dev_bearer_token")
-            st.caption("X利用時はコチラ（Cloud Run 連携時の認証トークン）")
-            yt_api_key = st.text_input("YouTube Data API v3 キー (任意)", value=default_yt_key, type="password", key="dev_yt_key")
-            st.caption("YouTube利用時はコチラ")
-
-        with st.container(border=True):
-            st.markdown("**ステータス ＆ MLOps 確認**")
-            backend_lbl = st.session_state.get("last_embedding_backend", "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)")
-            st.caption(
-                f"Cloud Run: `{'設定済み' if service_url.strip() else '未設定'}` / "
-                f"YouTube鍵: `{'設定済み' if yt_api_key.strip() else '未設定'}`\n"
-                f"文脈ベクトル: `{backend_lbl}`"
-            )
-
-            if st.button("MLOps ルーター状態を取得", width="stretch", key="btn_mlops_status"):
-                headers = {"Authorization": f"Bearer {id_token}"} if id_token.strip() else {}
-                try:
-                    resp = requests.get(f"{service_url.rstrip('/')}/mlops/status", headers=headers, timeout=15)
-                    if resp.status_code == 200:
-                        data = resp.json().get("router", {})
-                        st.success(f"Backend: {data.get('backend')} / Pulls: {data.get('total_pulls')}")
-                        st.json(data.get("ucb_scores", {}))
-                    else:
-                        st.warning(f"HTTP {resp.status_code}: IAM認証トークン入力で本番連動します。")
-                except Exception as e:
-                    st.error(f"接続エラー: {e}")
-
-    st.session_state["cloud_run_url"] = service_url
-    st.session_state["cloud_run_token"] = id_token
+        st.selectbox(
+            "言語選択",
+            preset_keys,
+            format_func=_format_lang_preset_choice,
+            key="sb_intl_preset",
+            on_change=_sync_intl_preset,
+        )
+        custom_intl = st.text_area(
+            "解析対象（英/韓/中など自由入力）", height=70, key="sb_intl_text",
+            on_change=_set_sidebar_panel, args=("intl",),
+        )
+        if custom_intl.strip():
+            analyzed = analyze_multilingual_comment(custom_intl)
+            st.info(f"**判定言語:** {analyzed['lang_label']}\n\n{analyzed['cultural_note']}")
 
 
 def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Series | None = None) -> None:
@@ -2290,7 +2304,6 @@ def main() -> None:
 
     render_sidebar_ai_assistants(base_df)
     render_sidebar_export_and_guide(base_df)
-    render_sidebar_developer_settings()
 
 
 if __name__ == "__main__":
