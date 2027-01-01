@@ -57,6 +57,8 @@ APP_DIR = Path(__file__).resolve().parent
 OUTPUTS_DIR = ROOT_DIR / "data" / "outputs"
 USER_PREFS_PATH = APP_DIR / "data" / "user_prefs.json"
 
+CLUSTER_COL_DISPLAY = "クラスター名(頻出語TOP3を表示)"
+
 ISLAND_PALETTE = [
     "#E63946", "#1D4ED8", "#16A34A", "#F97316",
     "#9333EA", "#06B6D4", "#EC4899", "#84CC16",
@@ -82,6 +84,8 @@ def _strip_parens(text: str) -> str:
 
 
 def _format_ai_model_with_beginner_note(choice: str) -> str:
+    if choice.startswith("（"):
+        return choice
     base = _strip_parens(choice)
     low = base.lower()
     if "gemini" in low:
@@ -866,7 +870,7 @@ def _build_cluster_summary_table(df: pd.DataFrame) -> pd.DataFrame:
         nu_n = int((grp["polarity"] == "neutral").sum())
         rows.append(
             {
-                "クラスターラベル": str(grp["cluster_label"].iloc[0]),
+                CLUSTER_COL_DISPLAY: str(grp["cluster_label"].iloc[0]),
                 "表示コメント数": f"{n:,} 件",
                 "ポジティブコメントのみ": f"{p_n / denom * 100:.1f}% ({p_n}件)",
                 "ネガティブコメントのみ": f"{ng_n / denom * 100:.1f}% ({ng_n}件)",
@@ -881,7 +885,7 @@ def _build_cluster_summary_table(df: pd.DataFrame) -> pd.DataFrame:
     tu = int((df["polarity"] == "neutral").sum())
     rows.append(
         {
-            "クラスターラベル": "全体合計",
+            CLUSTER_COL_DISPLAY: "全体合計",
             "表示コメント数": f"{len(df):,} 件",
             "ポジティブコメントのみ": f"{tp / tot * 100:.1f}% ({tp}件)",
             "ネガティブコメントのみ": f"{tn / tot * 100:.1f}% ({tn}件)",
@@ -948,9 +952,11 @@ def _enable_learning_panel() -> None:
     st.session_state["active_main_panel"] = "pulp"
 
 
-def _render_sidebar_auth_and_dev_settings() -> tuple[str, str, str]:
-    """APIキー・トークン入力と開発者設定をサイドバー上部（データ取得内）に配置する"""
+def render_fast_path_sidebar() -> None:
     default_url = os.getenv("CLOUD_RUN_URL", "https://youtube-fast-path-service-643940969500.us-central1.run.app")
+    st.session_state["cloud_run_url"] = st.session_state.get("cloud_run_url", default_url) or default_url
+    service_url = st.session_state["cloud_run_url"]
+
     default_yt_key = os.getenv("YOUTUBE_API_KEY", "")
     if not default_yt_key:
         try:
@@ -958,67 +964,66 @@ def _render_sidebar_auth_and_dev_settings() -> tuple[str, str, str]:
         except Exception:
             pass
 
-    with st.sidebar.expander("APIキー・認証トークン入力 (任意)", expanded=False):
-        id_token = st.text_input("Bearer トークン (任意)", type="password", key="dev_bearer_token")
-        st.caption("X利用時はコチラ（Cloud Run 連携時の認証トークン）")
-        yt_api_key = st.text_input("YouTube Data API v3 キー (任意)", value=default_yt_key, type="password", key="dev_yt_key")
-        st.caption("YouTube利用時はコチラ")
-
-    render_hover_tip(
-        "開発者設定",
-        "通常の閲覧では変更不要です。裏側サーバー(Cloud Run)の接続先変更や稼働ステータス確認に使います。",
-        target=st.sidebar,
-    )
-    with st.sidebar.expander("開発者・高度な接続設定 (API鍵・URL)", expanded=False):
-        service_url = st.text_input("Cloud Run URL", value=default_url, key="dev_cloud_run_url")
-        st.caption("裏側で高速データ取得・AI学習保存を行う Google Cloud サーバーの接続先です（通常は変更不要）。")
-
-        st.markdown("**ステータス ＆ MLOps 確認**")
-        backend_lbl = st.session_state.get("last_embedding_backend", "ローカル意味圧縮 (ハイブリッドTF-IDF + SVD)")
-        st.caption(
-            f"・**Cloud Run**: `{'設定済み' if service_url.strip() else '未設定'}`（裏側サーバー接続先）\n"
-            f"・**YouTube鍵**: `{'設定済み' if yt_api_key.strip() else '未設定'}`（API直接取得用の鍵）\n"
-            f"・**文脈ベクトル**: `{backend_lbl}`（コメントの意味の近さを計算する方式）"
-        )
-
-        if st.button("MLOps ルーター状態を取得", width="stretch", key="btn_mlops_status"):
-            headers = {"Authorization": f"Bearer {id_token}"} if id_token.strip() else {}
-            try:
-                resp = requests.get(f"{service_url.rstrip('/')}/mlops/status", headers=headers, timeout=15)
-                if resp.status_code == 200:
-                    data = resp.json().get("router", {})
-                    st.success(f"Backend: {data.get('backend')} / Pulls: {data.get('total_pulls')}")
-                    st.json(data.get("ucb_scores", {}))
-                else:
-                    st.warning(f"HTTP {resp.status_code}: IAM認証トークン入力で本番連動します。")
-            except Exception as e:
-                st.error(f"接続エラー: {e}")
-        st.caption("※ MLOps ルーター状態：Firestoreに蓄積された各AIモデルの評価回数と優先度スコアを確認します。")
-
-    st.session_state["cloud_run_url"] = service_url
-    st.session_state["cloud_run_token"] = id_token
-    return service_url, id_token, yt_api_key
-
-
-def render_fast_path_sidebar() -> None:
     st.sidebar.markdown("**1. データ取得**")
-    selected_mode = st.sidebar.selectbox(
-        "分析対象ソース（4種切替）",
-        SOURCE_MODES,
-        format_func=_strip_parens,
-        key="source_mode_select",
-        help="YouTubeのチャンネル・検索結果、またはX抽出ファイルから分析対象を選べます。",
-    )
-    st.sidebar.caption(SOURCE_GUIDE_TEXT[selected_mode])
 
-    if selected_mode.startswith("YouTube"):
-        is_channel = "チャンネル" in selected_mode
-        input_label = "対象URLをここに入力" if is_channel else "検索キーワードをここに入力"
-        placeholder = "https://www.youtube.com/@..." if is_channel else "例: ウマ娘 ライブ 演出"
-        target_input = st.sidebar.text_input(input_label, placeholder=placeholder, key="yt_target_input")
+    with st.sidebar.expander("①まずはコチラから", expanded=True):
+        selected_mode = st.selectbox(
+            "分析対象ソース（4種切替）",
+            SOURCE_MODES,
+            format_func=_strip_parens,
+            key="source_mode_select",
+            help="YouTubeのチャンネル・検索結果、またはX抽出ファイルから分析対象を選べます。",
+        )
+        st.caption(SOURCE_GUIDE_TEXT[selected_mode])
+
+        is_youtube = selected_mode.startswith("YouTube")
+        target_input = ""
+        x_query = ""
+        uploaded = None
+        yt_api_key = st.session_state.get("dev_yt_key", default_yt_key)
+        id_token = st.session_state.get("dev_bearer_token", "")
+
+        if is_youtube:
+            is_channel = "チャンネル" in selected_mode
+            input_label = "対象URLをここに入力" if is_channel else "検索キーワードをここに入力"
+            placeholder = "https://www.youtube.com/@..." if is_channel else "例: ウマ娘 ライブ 演出"
+            target_input = st.text_input(input_label, placeholder=placeholder, key="yt_target_input")
+
+            st.markdown("**APIキー・認証トークン入力**")
+            yt_api_key = st.text_input(
+                "YouTube Data API v3 キー",
+                value=default_yt_key,
+                type="password",
+                key="dev_yt_key",
+            )
+            st.caption("YouTube利用時はコチラ")
+        else:
+            is_x_account = "アカウント" in selected_mode
+            x_label = "アカウント名をここに入力" if is_x_account else "対象キーワードをここに入力"
+            x_placeholder = "例: @uma_musu" if is_x_account else "例: #ウマ娘"
+            x_query = st.text_input(x_label, placeholder=x_placeholder, key="x_target_label")
+
+            st.markdown("**APIキー・認証トークン入力**")
+            id_token = st.text_input(
+                "Bearer トークン",
+                type="password",
+                key="dev_bearer_token",
+            )
+            st.caption("X利用時はコチラ（Cloud Run 連携時の認証トークン）")
+
+            uploaded = st.file_uploader(
+                "X 拡張機能抽出ファイル (.json / .jsonl / .csv)",
+                type=["json", "jsonl", "csv"],
+                key="x_dom_uploader",
+            )
+
+    st.session_state["cloud_run_token"] = id_token
+
+    if is_youtube:
         has_target = bool(target_input.strip())
+        has_yt_key = bool(yt_api_key.strip())
 
-        with st.sidebar.expander("取得規模の調整", expanded=False):
+        with st.sidebar.expander("②取得規模の調整", expanded=False):
             yt_max_videos = st.radio(
                 "対象動画本数",
                 [5, 30],
@@ -1039,9 +1044,6 @@ def render_fast_path_sidebar() -> None:
                 f"最大 {est_max:,} 件（評価順） / 約 {est_units} ユニット（1日上限の約 {est_units / 100:.1f}%）"
             )
 
-        service_url, id_token, yt_api_key = _render_sidebar_auth_and_dev_settings()
-        has_yt_key = bool(yt_api_key.strip())
-
         col_a, col_b = st.sidebar.columns(2)
         with col_a:
             run_cloud = st.button("Cloud Run 実行", type="primary", width="stretch", disabled=not has_target)
@@ -1050,7 +1052,7 @@ def render_fast_path_sidebar() -> None:
         if not has_target:
             st.sidebar.caption("入力すると実行ボタンが有効になります。")
         elif not has_yt_key:
-            st.sidebar.caption("※ API直接取得を使うには上の「APIキー・認証トークン入力」でYouTube APIキーを入力してください。")
+            st.sidebar.caption("※ API直接取得を使うには上の「①まずはコチラから」でYouTube APIキーを入力してください。")
 
         if run_cloud:
             with st.spinner("Cloud Run Fast Path を実行中..."):
@@ -1080,13 +1082,6 @@ def render_fast_path_sidebar() -> None:
             else:
                 st.sidebar.warning(msg)
     else:
-        is_x_account = "アカウント" in selected_mode
-        x_label = "アカウント名をここに入力" if is_x_account else "対象キーワードをここに入力"
-        x_placeholder = "例: @uma_musu" if is_x_account else "例: #ウマ娘"
-        x_query = st.sidebar.text_input(x_label, placeholder=x_placeholder, key="x_target_label")
-        uploaded = st.sidebar.file_uploader("X 拡張機能抽出ファイル (.json / .jsonl / .csv)", type=["json", "jsonl", "csv"], key="x_dom_uploader")
-        _render_sidebar_auth_and_dev_settings()
-
         if uploaded is not None:
             upload_sig = f"{uploaded.name}:{uploaded.size}:{x_query}"
             if st.session_state.get("_last_x_upload_sig") != upload_sig:
@@ -1102,7 +1097,7 @@ def render_fast_path_sidebar() -> None:
                 else:
                     st.sidebar.error(msg)
 
-    if st.sidebar.button("サンプル体験", width="stretch", key="btn_load_reply_sample"):
+    if st.sidebar.button("サンプルデータで本ツールを試したい場合はコチラ", width="stretch", key="btn_load_reply_sample"):
         st.session_state["active_override_df"] = build_sample_dataset_with_replies()
         st.session_state["active_override_note"] = "体験用サンプル（YouTube引用・返信上位3件・投稿日時付き・15件）"
         st.session_state["active_exclude_terms"] = []
@@ -1125,7 +1120,7 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
         st.session_state["persona_chat"] = []
 
     st.sidebar.divider()
-    st.sidebar.markdown("**2. 補助機能・設定**")
+    st.sidebar.markdown("**参考：補助機能の有効化**")
     render_hover_tip(
         "クラスター別インタビュー",
         "選んだクラスターのコメントだけを根拠に、その層のコメント投稿者代表AIへ無料で質問できます。",
@@ -1135,43 +1130,45 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
         "クラスター別インタビュー",
         expanded=(st.session_state.get("active_sidebar_panel") == "persona"),
     ):
-        st.caption("各クラスターに属するコメント投稿者に質問できます（順番：①対象クラスター → ②使用モデル → ③インタビュー）")
+        st.caption("各クラスターに属するコメント投稿者に質問できます")
         if len(df) == 0:
             st.caption("対象データがありません。")
         else:
             ordered_cids = sort_cluster_ids_special_last(df["cluster"].unique().tolist())
+            cluster_placeholder = "（まず対象クラスターを選択）"
             cluster_opts = {
                 (df[df["cluster"] == c]["cluster_label"].iloc[0] if "cluster_label" in df.columns else f"クラスター{int(c) + 1}"): int(c)
                 for c in ordered_cids
             }
 
             # ① 対象クラスター
-            st.markdown("**① 対象クラスター**")
             chosen_label = st.selectbox(
                 "対象クラスター(コメント頻出語TOP3を表示)",
-                list(cluster_opts.keys()),
+                [cluster_placeholder] + list(cluster_opts.keys()),
                 key="persona_island_select",
                 on_change=_set_sidebar_panel,
                 args=("persona",),
             )
-            chosen_cid = cluster_opts[chosen_label]
+            step1_done = chosen_label in cluster_opts
+            chosen_cid = cluster_opts.get(chosen_label, 0)
 
-            # ② 使用モデル
-            st.markdown("**② 使用モデル**")
+            # ② 使用モデル（①未選択時は選択不可）
+            ai_placeholder = "（次に使用するAIモデルを選択）"
             ai_choices = _get_ai_only_model_choices()
             use_rule_based = st.checkbox(
                 "実コメント準拠のルールベース回答（AIを使わず実コメントから抽出）",
                 value=False,
                 key="persona_use_rule_based",
+                disabled=not step1_done,
                 on_change=_set_sidebar_panel,
                 args=("persona",),
             )
             selected_ai_model = st.selectbox(
                 "使用AIモデル",
-                ai_choices,
+                [ai_placeholder] + ai_choices,
                 format_func=_format_ai_model_with_beginner_note,
                 key="persona_model_select",
-                disabled=use_rule_based,
+                disabled=(not step1_done) or use_rule_based,
                 on_change=_set_sidebar_panel,
                 args=("persona",),
             )
@@ -1184,21 +1181,29 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
                 "自動フォールバックを有効にする",
                 value=True,
                 key="persona_enable_fallback",
-                disabled=use_rule_based,
+                disabled=(not step1_done) or use_rule_based,
                 on_change=_set_sidebar_panel,
                 args=("persona",),
                 help="上限到達時は Gemini → Groq → HF → ルールベース の順に自動切替します。",
             )
+            step2_done = step1_done and (use_rule_based or (selected_ai_model != ai_placeholder))
 
-            # ③ インタビュー
-            st.markdown("**③ インタビュー**")
+            # ③ インタビュー（①②未完了時は選択不可）
             with st.form("persona_chat_form", clear_on_submit=False):
-                q = st.text_input("質問を入力", value="一番心が動いたポイントと次回への期待は？")
-                submitted = st.form_submit_button(
-                    "質問する", type="primary", width="stretch",
-                    on_click=_set_sidebar_panel, args=("persona",),
+                q = st.text_input(
+                    "質問を入力",
+                    value="一番心が動いたポイントと次回への期待は？",
+                    disabled=not step2_done,
                 )
-            if submitted and q.strip():
+                submitted = st.form_submit_button(
+                    "質問する",
+                    type="primary",
+                    width="stretch",
+                    disabled=not step2_done,
+                    on_click=_set_sidebar_panel,
+                    args=("persona",),
+                )
+            if submitted and step2_done and q.strip():
                 with st.spinner("回答を作成中..."):
                     if use_rule_based:
                         res = answer_as_persona(df, chosen_cid, q, model_choice=_get_rule_based_model_key())
@@ -1259,164 +1264,177 @@ def render_sidebar_ai_assistants(df: pd.DataFrame) -> None:
 
 
 def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Series | None = None) -> None:
-    tab_sel, tab_rec = st.tabs(
-        [
-            "1. 代表コメント選定調整",
-            "2. クラスター形成調整",
-        ]
+    """パネル2：代表コメント選定調整 と クラスター形成調整（記憶学習）を 1 画面へ統合し自然に誘導"""
+    # --- STEP 1: 代表コメント選定調整 ---
+    st.markdown("##### STEP 1：代表コメントの選定・調整")
+    work_df = df[df["cluster"] != -1].copy() if (len(df) > 0 and "cluster" in df.columns and (df["cluster"] != -1).any()) else df
+    work_boost = learning_boost[df["cluster"] != -1] if (learning_boost is not None and len(learning_boost) == len(df) and len(work_df) != len(df)) else learning_boost
+
+    if "portfolio_pref" not in st.session_state:
+        st.session_state["portfolio_pref"] = load_user_portfolio_pref(default_items=2)
+    pref = st.session_state["portfolio_pref"]
+
+    pulp_label = "PuLP＝設定基準に基づく最適な代表コメントを選出"
+    ga_label = "GA＝クラスター間で多様性を重視する探索"
+    default_solver_label = pulp_label if pref.get("solver", "PuLP") == "PuLP" else ga_label
+
+    cur_solver = st.session_state.get("opt_solver_choice", default_solver_label)
+    if cur_solver not in (pulp_label, ga_label):
+        cur_solver = default_solver_label
+    use_pulp = (cur_solver == pulp_label)
+    cur_per_cluster = min(5, max(1, int(st.session_state.get("opt_per_cluster_n", min(5, max(1, int(pref.get("max_items", 2))))))))
+    raw_char_default = int(pref.get("max_tokens", 120))
+    if raw_char_default > 200:
+        raw_char_default = 120
+    cur_max_chars = min(200, max(40, int(st.session_state.get("opt_max_chars", raw_char_default))))
+    raw_div_default = int(round(float(pref.get("div_bonus", 3))))
+    if raw_div_default > 5:
+        raw_div_default = max(1, min(5, int(round(raw_div_default / 2.0))))
+    cur_div_level = min(5, max(1, int(st.session_state.get("opt_div_level", raw_div_default))))
+
+    pulp_res = _solve_per_cluster_portfolio(
+        work_df, per_cluster_n=cur_per_cluster, max_chars_per_comment=cur_max_chars,
+        div_level=cur_div_level, use_pulp=True, learning_boost=work_boost,
+    )
+    ga_res = _solve_per_cluster_portfolio(
+        work_df, per_cluster_n=cur_per_cluster, max_chars_per_comment=cur_max_chars,
+        div_level=cur_div_level, use_pulp=False, learning_boost=work_boost,
+    )
+    active_res = pulp_res if use_pulp else ga_res
+
+    selected_sorted = _sort_df_cluster_order(_attach_video_meta(active_res["selected"], work_df))
+    st.session_state["latest_pulp_selected"] = selected_sorted
+
+    show_yt_meta = _has_youtube_source(selected_sorted)
+    cols = ["cluster_label", "text", "like_count", "token_cost", "pos_neg_ratio"]
+    if show_yt_meta:
+        for mcol in ("source_title", "channel_title", "video_url"):
+            if mcol in selected_sorted.columns:
+                cols.append(mcol)
+    cols = [c for c in cols if c in selected_sorted.columns]
+
+    sel_rename = {
+        "cluster_label": CLUSTER_COL_DISPLAY,
+        "text": "代表コメント本文",
+        "like_count": "いいね数",
+        "token_cost": "文字コスト",
+        "pos_neg_ratio": "ポジネガ比率 (各0〜1)",
+        "source_title": "元動画タイトル",
+        "channel_title": "チャンネル名",
+        "video_url": "動画URL",
+    }
+    sel_col_cfg = {
+        CLUSTER_COL_DISPLAY: st.column_config.TextColumn(width="medium"),
+        "代表コメント本文": st.column_config.TextColumn(width="large"),
+        "いいね数": st.column_config.NumberColumn(width="small"),
+        "文字コスト": st.column_config.NumberColumn(width="small"),
+        "ポジネガ比率 (各0〜1)": st.column_config.TextColumn(width="small"),
+        "元動画タイトル": st.column_config.TextColumn(width="medium"),
+        "チャンネル名": st.column_config.TextColumn(width="small"),
+        "動画URL": st.column_config.LinkColumn("動画URL", display_text="動画を開く", width="small"),
+    }
+    st.dataframe(
+        selected_sorted[cols].rename(columns=sel_rename),
+        width="stretch", hide_index=True,
+        column_config=sel_col_cfg,
     )
 
-    with tab_sel:
-        work_df = df[df["cluster"] != -1].copy() if (len(df) > 0 and "cluster" in df.columns and (df["cluster"] != -1).any()) else df
-        work_boost = learning_boost[df["cluster"] != -1] if (learning_boost is not None and len(learning_boost) == len(df) and len(work_df) != len(df)) else learning_boost
-
-        if "portfolio_pref" not in st.session_state:
-            st.session_state["portfolio_pref"] = load_user_portfolio_pref(default_items=2)
-        pref = st.session_state["portfolio_pref"]
-
-        pulp_label = "PuLP＝設定基準に基づく最適な代表コメントを選出"
-        ga_label = "GA＝クラスター間で多様性を重視する探索"
-        default_solver_label = pulp_label if pref.get("solver", "PuLP") == "PuLP" else ga_label
-
-        cur_solver = st.session_state.get("opt_solver_choice", default_solver_label)
-        if cur_solver not in (pulp_label, ga_label):
-            cur_solver = default_solver_label
-        use_pulp = (cur_solver == pulp_label)
-        cur_per_cluster = min(5, max(1, int(st.session_state.get("opt_per_cluster_n", min(5, max(1, int(pref.get("max_items", 2))))))))
-        raw_char_default = int(pref.get("max_tokens", 120))
-        if raw_char_default > 200:
-            raw_char_default = 120
-        cur_max_chars = min(200, max(40, int(st.session_state.get("opt_max_chars", raw_char_default))))
-        raw_div_default = int(round(float(pref.get("div_bonus", 3))))
-        if raw_div_default > 5:
-            raw_div_default = max(1, min(5, int(round(raw_div_default / 2.0))))
-        cur_div_level = min(5, max(1, int(st.session_state.get("opt_div_level", raw_div_default))))
-
-        pulp_res = _solve_per_cluster_portfolio(
-            work_df, per_cluster_n=cur_per_cluster, max_chars_per_comment=cur_max_chars,
-            div_level=cur_div_level, use_pulp=True, learning_boost=work_boost,
-        )
-        ga_res = _solve_per_cluster_portfolio(
-            work_df, per_cluster_n=cur_per_cluster, max_chars_per_comment=cur_max_chars,
-            div_level=cur_div_level, use_pulp=False, learning_boost=work_boost,
-        )
-        active_res = pulp_res if use_pulp else ga_res
-
-        selected_sorted = _sort_df_cluster_order(_attach_video_meta(active_res["selected"], work_df))
-        st.session_state["latest_pulp_selected"] = selected_sorted
-
-        show_yt_meta = _has_youtube_source(selected_sorted)
-        cols = ["cluster_label", "text", "like_count", "token_cost", "pos_neg_ratio"]
-        if show_yt_meta:
-            for mcol in ("source_title", "channel_title", "video_url"):
-                if mcol in selected_sorted.columns:
-                    cols.append(mcol)
-        cols = [c for c in cols if c in selected_sorted.columns]
-
-        sel_rename = {
-            "cluster_label": "クラスターラベル",
-            "text": "代表コメント本文",
-            "like_count": "いいね数",
-            "token_cost": "文字コスト",
-            "pos_neg_ratio": "ポジネガ比率 (各0〜1)",
-            "source_title": "元動画タイトル",
-            "channel_title": "チャンネル名",
-            "video_url": "動画URL",
-        }
-        sel_col_cfg = {
-            "クラスターラベル": st.column_config.TextColumn(width="medium"),
-            "代表コメント本文": st.column_config.TextColumn(width="large"),
-            "いいね数": st.column_config.NumberColumn(width="small"),
-            "文字コスト": st.column_config.NumberColumn(width="small"),
-            "ポジネガ比率 (各0〜1)": st.column_config.TextColumn(width="small"),
-            "元動画タイトル": st.column_config.TextColumn(width="medium"),
-            "チャンネル名": st.column_config.TextColumn(width="small"),
-            "動画URL": st.column_config.LinkColumn("動画URL", display_text="動画を開く", width="small"),
-        }
-        st.dataframe(
-            selected_sorted[cols].rename(columns=sel_rename),
-            width="stretch", hide_index=True,
-            column_config=sel_col_cfg,
-        )
-
-        with st.container(border=True):
-            top_l, top_r = st.columns([3.2, 1.3])
-            with top_l:
-                solver_choice = st.radio(
-                    "代表コメントの選出に使うアルゴリズムを選択",
-                    [pulp_label, ga_label],
-                    index=0 if use_pulp else 1,
-                    key="opt_solver_choice",
-                    on_change=_set_main_panel,
-                    args=("pulp",),
-                )
-            with top_r:
-                st.write("")
-                save_clicked = st.button(
-                    "この選出バランスを好みに記憶",
-                    key="btn_save_portfolio_pref",
-                    type="primary",
-                    width="stretch",
-                    on_click=_set_main_panel,
-                    args=("pulp",),
-                )
-
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                per_cluster_n = st.slider(
-                    "選出件数 / クラスター", 1, 5,
-                    cur_per_cluster, key="opt_per_cluster_n", on_change=_set_main_panel, args=("pulp",),
-                )
-                st.caption("上記表に載せる件数です（各クラスターから指定件数ずつ抽出）。")
-            with c2:
-                max_chars = st.slider(
-                    "1件あたり文字数上限", 40, 200, cur_max_chars,
-                    step=20, key="opt_max_chars", on_change=_set_main_panel, args=("pulp",),
-                )
-                st.caption("各代表コメント1件あたりの文字数上限です。")
-            with c3:
-                div_level = st.slider(
-                    "話題の多様性重視度", 1, 5, cur_div_level,
-                    step=1, key="opt_div_level", on_change=_set_main_panel, args=("pulp",),
-                )
-                st.caption("高いほど複数クラスターへ分散して選出します（5段階）。")
-
-            if save_clicked:
-                new_pref = {
-                    "max_items": per_cluster_n, "max_tokens": max_chars, "div_bonus": div_level,
-                    "min_one": True, "solver": "PuLP" if solver_choice == pulp_label else "GA",
-                    "saved_count": int(pref["saved_count"]) + 1,
-                }
-                st.session_state["portfolio_pref"] = new_pref
-                save_user_portfolio_pref(new_pref)
-                st.success("選出バランスを次回以降のデフォルト設定として記憶・保存しました。")
-                st.rerun()
-
-            if pref["saved_count"] > 0:
-                st.caption(
-                    f"記憶済み（{pref['saved_count']}回）: `{pref.get('solver', 'PuLP')}` / 各`{cur_per_cluster}件` / 上限`{cur_max_chars}字` / 多様性`{cur_div_level}/5`"
-                )
-
-        with st.expander("PuLP vs GA 性能比較", expanded=False):
-            comp = pd.DataFrame(
-                [
-                    {"状態": "表示中" if use_pulp else "-", "手法": "PuLP (厳密解)", "価値スコア": pulp_res["objective"], "合計文字数": pulp_res["total_tokens"], "カバー数": pulp_res["clusters_covered"], "時間(ms)": pulp_res["elapsed_ms"]},
-                    {"状態": "表示中" if not use_pulp else "-", "手法": "GA (近似解)", "価値スコア": ga_res["objective"], "合計文字数": ga_res["total_tokens"], "カバー数": ga_res["clusters_covered"], "時間(ms)": ga_res["elapsed_ms"]},
-                ]
+    with st.container(border=True):
+        top_l, top_r = st.columns([3.2, 1.3])
+        with top_l:
+            solver_choice = st.radio(
+                "代表コメントの選出に使うアルゴリズムを選択",
+                [pulp_label, ga_label],
+                index=0 if use_pulp else 1,
+                key="opt_solver_choice",
+                on_change=_set_main_panel,
+                args=("pulp",),
             )
-            st.dataframe(comp, width="stretch", hide_index=True)
+        with top_r:
+            st.write("")
+            save_clicked = st.button(
+                "この選出バランスを好みに記憶",
+                key="btn_save_portfolio_pref",
+                type="primary",
+                width="stretch",
+                on_click=_set_main_panel,
+                args=("pulp",),
+            )
 
-    with tab_rec:
-        fb, apply_learning, active_cids = _get_learning_controls()
-        ctrl_l, ctrl_r = st.columns([3, 1.3])
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            per_cluster_n = st.slider(
+                "選出件数 / クラスター", 1, 5,
+                cur_per_cluster, key="opt_per_cluster_n", on_change=_set_main_panel, args=("pulp",),
+            )
+            st.caption("上記表に載せる件数です（各クラスターから指定件数ずつ抽出）。")
+        with c2:
+            max_chars = st.slider(
+                "1件あたり文字数上限", 40, 200, cur_max_chars,
+                step=20, key="opt_max_chars", on_change=_set_main_panel, args=("pulp",),
+            )
+            st.caption("各代表コメント1件あたりの文字数上限です。")
+        with c3:
+            div_level = st.slider(
+                "話題の多様性重視度", 1, 5, cur_div_level,
+                step=1, key="opt_div_level", on_change=_set_main_panel, args=("pulp",),
+            )
+            st.caption("高いほど複数クラスターへ分散して選出します（5段階）。")
+
+        if save_clicked:
+            new_pref = {
+                "max_items": per_cluster_n, "max_tokens": max_chars, "div_bonus": div_level,
+                "min_one": True, "solver": "PuLP" if solver_choice == pulp_label else "GA",
+                "saved_count": int(pref["saved_count"]) + 1,
+            }
+            st.session_state["portfolio_pref"] = new_pref
+            save_user_portfolio_pref(new_pref)
+            st.success("選出バランスを次回以降のデフォルト設定として記憶・保存しました。")
+            st.rerun()
+
+        if pref["saved_count"] > 0:
+            st.caption(
+                f"記憶済み（{pref['saved_count']}回）: `{pref.get('solver', 'PuLP')}` / 各`{cur_per_cluster}件` / 上限`{cur_max_chars}字` / 多様性`{cur_div_level}/5`"
+            )
+
+    with st.expander("PuLP vs GA 性能比較（詳細ベンチマーク）", expanded=False):
+        comp = pd.DataFrame(
+            [
+                {"状態": "表示中" if use_pulp else "-", "手法": "PuLP (厳密解)", "価値スコア": pulp_res["objective"], "合計文字数": pulp_res["total_tokens"], "カバー数": pulp_res["clusters_covered"], "時間(ms)": pulp_res["elapsed_ms"]},
+                {"状態": "表示中" if not use_pulp else "-", "手法": "GA (近似解)", "価値スコア": ga_res["objective"], "合計文字数": ga_res["total_tokens"], "カバー数": ga_res["clusters_covered"], "時間(ms)": ga_res["elapsed_ms"]},
+            ]
+        )
+        st.dataframe(comp, width="stretch", hide_index=True)
+
+    # --- STEP 2: 注目クラスターの学習・推薦調整 ---
+    st.divider()
+    st.markdown("##### STEP 2：注目したいクラスターを学習して推薦順位を調整する")
+    st.caption("STEP 1 の結果を見て「この話題のクラスターをもっと優先して見たい」と感じたら、下で選んで『有用として学習』を押してください。")
+
+    fb, apply_learning, active_cids = _get_learning_controls()
+    with st.container(border=True):
+        ctrl_l, ctrl_m, ctrl_r = st.columns([2.2, 2.2, 1.2])
         with ctrl_l:
+            focus_mode = st.radio(
+                "注目度の重視方針",
+                ["人気トピック重視", "未発見コメント重視"],
+                horizontal=True,
+                key="ucb_focus_mode_radio",
+                on_change=_set_main_panel,
+                args=("pulp",),
+            )
+        with ctrl_m:
+            st.write("")
             st.toggle(
                 "学習影響を推薦順位・メイン集計に反映する",
-                key="apply_learning_effect", on_change=_set_main_panel, args=("pulp",),
+                key="apply_learning_effect",
+                on_change=_set_main_panel,
+                args=("pulp",),
             )
         with ctrl_r:
+            st.write("")
             st.button(
-                "学習履歴リセット", key="btn_reset_learning", width="stretch",
+                "学習リセット", key="btn_reset_learning", width="stretch",
                 on_click=_reset_learning_history, disabled=(len(fb) == 0),
             )
 
@@ -1440,16 +1458,7 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
             st.session_state["active_learning_cids"] = [learned_label_map[lbl] for lbl in selected_labels]
             active_cids = st.session_state["active_learning_cids"]
 
-        focus_mode = st.radio(
-            "注目度の重視方針",
-            ["人気トピック重視", "未発見コメント重視"],
-            horizontal=True,
-            key="ucb_focus_mode_radio",
-            on_change=_set_main_panel,
-            args=("pulp",),
-        )
         kappa = 0.2 if focus_mode == "人気トピック重視" else 2.5
-
         rec_df = recommend_islands_bayesian(
             df, kappa=kappa, island_feedback=fb,
             apply_learning=bool(st.session_state["apply_learning_effect"]),
@@ -1480,7 +1489,7 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
             errors="ignore",
         ).rename(
             columns={
-                "島ラベル": "クラスターラベル",
+                "島ラベル": CLUSTER_COL_DISPLAY,
                 "深掘り学習回数": "あなたの注目マーク数",
                 "ベイズ獲得スコア(UCB)": "次に見るべき注目度",
             }
@@ -1488,14 +1497,14 @@ def render_pulp_and_recommend_section(df: pd.DataFrame, learning_boost: pd.Serie
         st.dataframe(
             rec_display, width="stretch", hide_index=True,
             column_config={
-                "クラスターラベル": st.column_config.TextColumn(width="medium"),
+                CLUSTER_COL_DISPLAY: st.column_config.TextColumn(width="medium"),
                 "コメント数": st.column_config.NumberColumn(width="small"),
                 "あなたの注目マーク数": st.column_config.NumberColumn(width="small"),
                 "次に見るべき注目度": st.column_config.NumberColumn(width="small"),
             },
         )
 
-        fb_col1, fb_col2 = st.columns([3, 1])
+        fb_col1, fb_col2 = st.columns([3, 1.2])
         cluster_opts = {label: cid for cid, label in cluster_id_to_label.items()}
         with fb_col1:
             fb_label = st.selectbox(
@@ -1528,7 +1537,7 @@ def _render_semantic_query_bar_block(
     bar_color: str,
 ) -> None:
     q_text = st.text_input(
-        "このテキストにそったコメントを優先表示",
+        "この入力テキストにそったコメントをクラスター別に表示",
         placeholder=placeholder,
         key=f"sem_q_{section_key}",
         on_change=_set_main_panel,
@@ -1569,7 +1578,7 @@ def _render_semantic_query_bar_block(
     fig_q.update_traces(
         hovertemplate="<b>%{x}</b><br>該当件数: %{y}件<br><br><b>いいね上位3件:</b><br>%{customdata[0]}<extra></extra>"
     )
-    fig_q.update_layout(xaxis_title="クラスターラベル", yaxis_title="該当コメント数", height=320, hoverlabel=dict(align="left"))
+    fig_q.update_layout(xaxis_title=CLUSTER_COL_DISPLAY, yaxis_title="該当コメント数", height=320, hoverlabel=dict(align="left"))
     st.plotly_chart(fig_q, width="stretch")
 
     if top3_by_cluster:
@@ -1596,7 +1605,7 @@ def render_style_and_flow_section(df: pd.DataFrame, exclude_terms: list[str] | N
     ordered_cids = sort_cluster_ids_special_last(styled_df["cluster"].unique().tolist())
     ordered_labels = [str(styled_df[styled_df["cluster"] == c]["cluster_label"].iloc[0]) for c in ordered_cids]
 
-    t_style, t_flow = st.tabs(["1. 投稿スタイル・感情比較", "2. 会話の流れ（前・本文・後）"])
+    t_style, t_flow = st.tabs(["1. 投稿スタイル・感情比較", "2. いいねが一番多いコメント前後の流れ解析"])
 
     with t_style:
         st.caption("棒グラフにカーソルを重ねると、各区分のいいね上位3件の全文が表示されます。")
@@ -1630,7 +1639,7 @@ def render_style_and_flow_section(df: pd.DataFrame, exclude_terms: list[str] | N
             hovertemplate="<b>%{x}</b><br>区分: %{customdata[0]} (%{y}件)<br><br><b>いいね上位3件:</b><br>%{customdata[1]}<extra></extra>"
         )
         fig_style.update_layout(
-            xaxis_title="クラスターラベル", yaxis_title="コメント数", height=420,
+            xaxis_title=CLUSTER_COL_DISPLAY, yaxis_title="コメント数", height=420,
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
             hoverlabel=dict(align="left"),
         )
@@ -1669,7 +1678,7 @@ def render_style_and_flow_section(df: pd.DataFrame, exclude_terms: list[str] | N
             hovertemplate="<b>%{x}</b><br>区分: %{customdata[0]} (%{y}件)<br><br><b>いいね上位3件:</b><br>%{customdata[1]}<extra></extra>"
         )
         fig_pol.update_layout(
-            xaxis_title="クラスターラベル", yaxis_title="コメント数", height=420,
+            xaxis_title=CLUSTER_COL_DISPLAY, yaxis_title="コメント数", height=420,
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
             hoverlabel=dict(align="left"),
         )
@@ -1686,7 +1695,7 @@ def render_style_and_flow_section(df: pd.DataFrame, exclude_terms: list[str] | N
         all_choice_label = f"全体（全クラスター合計・{len(styled_df):,}件）"
         island_choices = [all_choice_label] + ordered_labels
         focus_island = st.selectbox(
-            "会話の流れを見る対象を選択",
+            "前後の流れを見る対象クラスターを選択",
             island_choices, key="flow_focus_island", on_change=_set_main_panel, args=("discover",),
         )
         sub_df = styled_df.copy() if focus_island == all_choice_label else styled_df[styled_df["cluster_label"] == focus_island].copy()
@@ -1803,7 +1812,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
     has_dates = dt_series is not None and dt_series.notna().sum() >= 2
 
     with st.container(border=True):
-        st.markdown("#### 分析条件・クラスター形成を決める")
+        st.markdown("#### ②分析条件・クラスター形成を決める")
 
         r1c1, r1c2, r1c3, r1c4 = st.columns([1.5, 1.5, 1.5, 1.5])
         with r1c1:
@@ -1889,8 +1898,10 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         st.divider()
         ik_hdr_l, ik_hdr_r = st.columns([3.5, 1.5])
         with ik_hdr_l:
-            st.markdown("**各クラスターごとの個別単語絞り込み ＆ 基準コメント選定**")
+            st.markdown("#### ③各クラスターごとの個別単語絞り込み ＆ 基準コメント選定")
+            st.caption("クラスターの基準として採用したいコメントを選んでください。")
         with ik_hdr_r:
+            st.write("")
             st.button(
                 "個別単語・基準をすべて消去",
                 key="btn_clear_island_kw_integrated",
@@ -2026,7 +2037,8 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
 
     _, _, summary_map = get_active_summary_model_and_map(working_df)
 
-    with st.expander("上位エンゲージメントコメント (行クリックで返信上位3件)", expanded=False):
+    # 分析結果その1
+    with st.expander("分析結果その1：上位いいねコメントを把握 (行クリックで返信上位コメント3件を表示)", expanded=False):
         ranked_base = working_df.copy()
         ranked_base["learning_boost"] = comment_boost.values if len(comment_boost) == len(ranked_base) else 0.0
         n_cls = max(1, int(ranked_base["cluster"].nunique()))
@@ -2047,7 +2059,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                     base_cols.append(mcol)
         display_cols = [c for c in base_cols if c in ranked_view.columns]
         rename_map = {
-            "cluster_label": "クラスターラベル",
+            "cluster_label": CLUSTER_COL_DISPLAY,
             "text": "コメント本文",
             "ai_summary": "クラスター内容のAI要約モデル",
             "like_count": "いいね数",
@@ -2061,7 +2073,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
             ranked_view[display_cols].rename(columns=rename_map),
             width="stretch", height=340, hide_index=True, on_select="rerun", selection_mode="single-row", key="top_comments_table",
             column_config={
-                "クラスターラベル": st.column_config.TextColumn(width="small"),
+                CLUSTER_COL_DISPLAY: st.column_config.TextColumn(width="small"),
                 "コメント本文": st.column_config.TextColumn(width="medium"),
                 "クラスター内容のAI要約モデル": st.column_config.TextColumn(width="medium"),
                 "いいね数": st.column_config.NumberColumn(width="small"),
@@ -2093,7 +2105,8 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                     else:
                         st.caption("このコメントには返信データがありません。")
 
-    with st.expander("メイングラフの表示切替", expanded=False):
+    # 分析結果その2
+    with st.expander("分析結果その2：グラフでコメント集計/分析結果を可視化", expanded=False):
         map_mode = st.radio(
             "グラフ種別を選択",
             [
@@ -2160,7 +2173,7 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                     fig.update_layout(
                         xaxis_title=x_label,
                         yaxis_title=y_label,
-                        legend_title_text="クラスター（件数）",
+                        legend_title_text=CLUSTER_COL_DISPLAY,
                         margin=dict(l=95, r=20, t=55, b=65),
                     )
                     fig.update_traces(marker=dict(size=10, line=dict(width=1, color="white"), opacity=0.88))
@@ -2176,19 +2189,20 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
                 hover_data=hover_cfg,
                 title="反応マップ（縦軸：いいね数 × 横軸：返信数）", height=480,
             )
-            fig.update_layout(xaxis_title="返信数", yaxis_title="いいね数", legend_title_text="クラスター（件数）")
+            fig.update_layout(xaxis_title="返信数", yaxis_title="いいね数", legend_title_text=CLUSTER_COL_DISPLAY)
             fig.update_traces(marker=dict(size=10, line=dict(width=1, color="white"), opacity=0.88))
             st.plotly_chart(fig, width="stretch")
 
             if int(working_df["reply_count"].max()) == 0:
                 st.caption("補足：現在の蓄積データは返信数がすべて 0 件のため、横軸 0 の位置に縦並びで表示されています（API直接取得やサンプルで横方向にも広がります）。")
 
-    with st.expander("クラスター別 コメント数・感情構成サマリー", expanded=False):
+    # 分析結果その3
+    with st.expander("分析結果その3：クラスター別 コメント数・感情構成", expanded=False):
         summary_tbl = _build_cluster_summary_table(working_df)
         st.dataframe(
             summary_tbl, width="stretch", hide_index=True,
             column_config={
-                "クラスターラベル": st.column_config.TextColumn(width="medium"),
+                CLUSTER_COL_DISPLAY: st.column_config.TextColumn(width="medium"),
                 "表示コメント数": st.column_config.TextColumn(width="small"),
                 "ポジティブコメントのみ": st.column_config.TextColumn(width="small"),
                 "ネガティブコメントのみ": st.column_config.TextColumn(width="small"),
@@ -2197,7 +2211,8 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
             },
         )
 
-    with st.expander(f"全コメント一覧（条件無視・読み込み全 {len(df):,} 件 / 単語絞り込み）", expanded=False):
+    # 分析結果その4
+    with st.expander(f"分析結果その4：全コメント一覧（条件無視・読み込み全 {len(df):,} 件 / 単語絞り込みも可能）", expanded=False):
         rk1, rk2, rk3, rk4, rk5 = st.columns([1.3, 1.3, 1.3, 1.3, 0.9])
         with rk1:
             raw_kw1 = st.text_input("単語絞り込み 1", placeholder="例1: 演出", key="raw_all_kw_1")
@@ -2248,21 +2263,21 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
         )
 
     st.divider()
-    st.markdown("#### サブ：分析や集計の補足機能")
+    st.markdown("#### おまけ：分析や集計の向上機能")
 
     render_hover_tip(
         "パネル1の概要（カーソルを合わせる）",
         "「クラスター内容のAI要約モデル」で適用するAIモデルを決めます。",
     )
     with st.expander(
-        "1. AI要約モデルの選考",
+        "1. AI要約モデルの調整",
         expanded=(st.session_state.get("active_main_panel") == "ab"),
     ):
         render_ab_inline_section(working_df)
 
     render_hover_tip(
         "パネル2の概要（カーソルを合わせる）",
-        "各クラスターに関して、貴方の好みに合う代表コメントを選べます。",
+        "各クラスターの代表コメント選定条件と、注目クラスターの学習優先度を 1 画面で続けて調整できます。",
     )
     with st.expander(
         "2. 代表コメント選定 ＆ コメント推薦機能の調整（記憶学習）",
@@ -2272,10 +2287,10 @@ def render_main_workspace(df: pd.DataFrame, source_note: str, is_real: bool) -> 
 
     render_hover_tip(
         "パネル3の概要（カーソルを合わせる）",
-        "各クラスターの投稿スタイル・感情比率を比較し、文意条件での定量分析や本文1位・2位の前後コメントを確認できます。",
+        "各クラスターの投稿スタイル・感情比率を比較し、入力テキストに沿った表示やいいね最多コメント前後の流れを確認できます。",
     )
     with st.expander(
-        "3. クラスター別のコメント傾向比較 ＆ 会話の流れ",
+        "3. クラスター別のコメント傾向比較 ＆ いいねが一番多いコメント前後の流れ解析",
         expanded=(st.session_state.get("active_main_panel") == "discover"),
     ):
         render_style_and_flow_section(working_df, exclude_terms=exclude_terms)
